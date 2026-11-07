@@ -879,8 +879,9 @@ class PhysicsRatioModel:
     
     This is more physically correct and sample-efficient than general linear regression.
     """
-    def __init__(self, var_name):
+    def __init__(self, var_name, percentile: float = 10.0):
         self.var_name = var_name
+        self.percentile = float(percentile)
         self.ratio = None
         self.ratios = []  # Store all observed ratios
         self.ratios_filtered = []  # Ratios after outlier removal
@@ -931,14 +932,14 @@ class PhysicsRatioModel:
             self.ratios_filtered = self.ratios
             self.n_outliers_removed = 0
         
-        # Use 10th percentile for very conservative predictions — even 25th percentile
-        # was too optimistic (KB stored older high-retention samples), predicting vx=46
-        # when actual was vx=33. Forces planner to reject marginal slide-dependent plans
-        # and fall back to block_aim_ff which worked well in Sept runs.
+        # Default 10th percentile is very conservative — even 25th percentile was too
+        # optimistic for rolling_t05 (KB stored older high-retention samples), predicting
+        # vx=46 when actual was vx=33; it forced the planner onto block_aim_ff. Callers
+        # pass percentile=50 where an under-estimate makes levels unsolvable instead.
         if len(self.ratios_filtered) > 0:
-            self.ratio = np.percentile(self.ratios_filtered, 10)
+            self.ratio = np.percentile(self.ratios_filtered, self.percentile)
         elif len(self.ratios) > 0:
-            self.ratio = np.percentile(self.ratios, 10)  # Fall back to all ratios
+            self.ratio = np.percentile(self.ratios, self.percentile)  # Fall back to all ratios
         else:
             self.ratio = 0.5 if self.var_name == 'v_x' else -0.3
         
@@ -2554,7 +2555,11 @@ def update_block_impulse_learning(
 
 # Platform slide v_x for PDDL: linear 4-feature LR collapses (~0.04 R²) when KB mixes
 # bounces and slides. Ratio on slide-like samples is injectable and stable.
-PLATFORM_SLIDE_POST_VY_MAX = 15.0
+# Post-contact v_y is measured in 16.7 px/s steps (GT frame quantization), so a flat
+# slide reads 16.7 or 33.3. 15.0 rejected every real slide (run_20261107_112752: all 4
+# rolling_t02 landings, ratios 0.33-0.75). 35.0 keeps two quantization steps; bounces
+# off a platform read much larger |v_y|.
+PLATFORM_SLIDE_POST_VY_MAX = 35.0
 PLATFORM_VX_RATIO_MIN_SAMPLES = 5
 PLATFORM_VX_RATIO_MIN_PRE_VX = 25.0
 # Keep samples that look like forward slide (not reverse bounce / sign flip).
@@ -2562,6 +2567,11 @@ PLATFORM_VX_RATIO_MIN_PRE_VX = 25.0
 # previously filtered out, causing the sim to use optimistic predictions (vx=51 vs actual=33).
 PLATFORM_VX_RATIO_MIN_RETENTION = 0.25
 PLATFORM_VX_RATIO_MAX_RETENTION = 1.05
+# Slide-entry retention used by ENHSP: the median landing. The old 10th percentile
+# (0.50) left the pig out of slide reach on 8/13 rolling_t02 levels the game wins
+# with a 45° platform shot (run_20261107_121814); the median after the IQR filter
+# (0.71) gives ENHSP plans on all 13, plus 3 of the 9 levels the 45° shot lost.
+PLATFORM_VX_RATIO_PERCENTILE = 50.0
 
 
 def _platform_vx_ratio_sample_indices(kb_event: dict, slide_only: bool = True):
@@ -2578,10 +2588,13 @@ def _platform_vx_ratio_sample_indices(kb_event: dict, slide_only: bool = True):
             continue
         pv = float(post_vx[i])
         vy = float(post_vy[i])
+        # Reversed v_x is a face hit (bounce off a platform side), which the domain
+        # models with collision_platform_face, not a slide entry. They were 85/189 KB
+        # samples in run_20261107_121814 and dragged ratio_all to 0.125.
+        if pv == 0.0 or np.sign(pv) != np.sign(pre_vx):
+            continue
         if slide_only:
             if abs(vy) > PLATFORM_SLIDE_POST_VY_MAX:
-                continue
-            if pv != 0.0 and np.sign(pv) != np.sign(pre_vx):
                 continue
             ratio = pv / pre_vx if pre_vx != 0.0 else 0.0
             if not (PLATFORM_VX_RATIO_MIN_RETENTION <= abs(ratio) <= PLATFORM_VX_RATIO_MAX_RETENTION):
@@ -2607,7 +2620,7 @@ def train_platform_pddl_vx_ratio(kb_event: dict, slide_only: bool = True):
     post_vx = [float(variables["v_x"]["value"][i]) for i in indices]
     filtered_states = [states[i] for i in indices]
 
-    ratio_model = PhysicsRatioModel("v_x")
+    ratio_model = PhysicsRatioModel("v_x", percentile=PLATFORM_VX_RATIO_PERCENTILE)
     ratio_model.fit(pre_vx, post_vx)
     if ratio_model.ratio is None:
         return None

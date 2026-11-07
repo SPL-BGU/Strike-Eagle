@@ -12,7 +12,29 @@ CSV export: [`PDDL_PROCESSES_EVENTS.csv`](PDDL_PROCESSES_EVENTS.csv) (same rows 
 - **Inputs** — every fluent and predicate the definition reads, in the precondition or on the right-hand side of an effect, grouped by entity.
 - `#t` — continuous time (processes only); the domain time unit is 0.01 s, so most rates use `#t/100`.
 - `r` = `bird_radius`, `w`/`h` = `block_width`/`block_height`, `pw` = `platform_width`, `line(pl, x)` = `platform_line_c + platform_slope · x` (platform top edge at `x`).
-- **Learnt** — present only on definitions whose body is overridden from learned data (see next section). Values marked *(injected)* come from those placeholders; the numbers shown are from the current `base_domain_modified.pddl` and change from run to run.
+- **Learnt** — present only on definitions whose body is overridden from learned data (see next section). Values marked *(injected)* come from those placeholders. They change from shot to shot, so they are written as symbols: `F` = platform friction, `k` = block push ratio, `s` = platform slide speed ratio, `FLOOR` = `{SE-ground-y}` (360). Example values are from `base_domain_modified.pddl` on 2026-10-24.
+
+## Changes since the 25/10 meeting
+
+Baseline: commit `cbe51980` (2026-10-24 18:07), the last commit before the meeting. Everything below is in the working tree and **not committed yet**. Run IDs (`run_…`) refer to `log/`.
+
+### Domain (`base_domain.pddl`): contact geometry
+
+The thresholds below are fitted to 754 logged single_force t04 shots with the new [`scripts/fit_contact_geometry.py`](../../scripts/fit_contact_geometry.py). Outcome balanced accuracy is 0.91, against 0.56 for the old rules (2026-11-04).
+
+| Definition | Before | Now | Why |
+|---|---|---|---|
+| `collision_platform_face` | — | **New event.** It covers the left face, right face and underside of a platform, and sets `bounce_count ← 3`, which ends the shot. | `collision_platform` only modelled landing from above. Plans that clipped a roof corner or hit the side of the pig's platform passed straight through it in ENHSP, while in the game the bird stopped (`run_20261104_111838` L1/L2). |
+| `collision_platform` | x window `±(pw/2 + 1.1r)`; `y − r ≤ line` | `vy_bird < 0` (must be descending); centre over the platform, `|x − x_pl| ≤ pw/2`; `y − 2r ≤ line` | Fitted landing window. Corner contact is now a face hit, not a landing. |
+| `platform_sliding` | left guard `x + 0.35r ≥ left edge` | `x + 2r ≥ left edge` | Matches the 2r landing margin, so a bird that lands on the left corner moving right keeps sliding instead of freezing. |
+| `platform_slide_end` | off the left edge whenever `x + 0.35r < left edge` | also requires `vx_bird < 0` | Same corner-landing case: the slide no longer ends at once. |
+| `collision_pig_kill` | `dist ≤ r + r_pig − 4.0` (needed overlap) | `dist ≤ r + r_pig` (touching) | The fit suggested +3.5 px; 0 was chosen as the conservative step. The sim still uses `PIG_HIT_EPSILON = 2.0`. |
+
+### Learning
+
+| Change | Where | Why |
+|---|---|---|
+| `PLATFORM_SLIDE_POST_VY_MAX` 15.0 → **35.0** (the filter that decides which platform contacts count as slides for the `v_x` ratio behind `{SE-collision-platform-effect}`) | `events/learn_events.py` | Ground-truth `v_y` is quantized in 16.7 px/s steps, so a flat slide reads 16.7 or 33.3. At 15.0, every real slide was rejected: all 4 rolling t02 landings in `run_20261107_112752` (ratios 0.33–0.75). As a result the platform effect stayed on the 0.35 heuristic. |
 
 ## Learnt / overridden definitions
 
@@ -20,7 +42,8 @@ The template is [`pddl_files/base_domain.pddl`](pddl_files/base_domain.pddl). Be
 
 | Placeholder | Overrides | Source (`kb` key) | Selection / fallback |
 |---|---|---|---|
-| `{SE-collision-ground-effect}` | **whole effect** of `collision_ground` | `collision` (ground-contact samples from GT trajectories, `learn_collision_effects`) | Tried in order: affine **LR** (4-feature PDDL LR, used if it passes the R² gates and has no extended features) → **M5** model tree (`lineartree`) → **placeholder**. The placeholder is a roll: `y ← 0.35r`, `vx ×0.35`, `vy ×0.5`, `v_bird ← 0.35·vx`, `x` advance, `mod ← 2`. With `enhsp_ground_placeholder`, the LR/M5 step is skipped and the placeholder is always used. |
+| `{SE-ground-y}` | the floor height in `flying` and `collision_ground` | — (constant `PLAYFIELD_FLOOR_Y`) | Not learnt: always `360.0`, the floor in raw PDDL y (same frame as the problem objects and the forward sim). |
+| `{SE-collision-ground-effect}` | **whole effect** of `collision_ground` | `collision` (ground-contact samples from GT trajectories, `learn_collision_effects`) | Tried in order: affine **LR** (4-feature PDDL LR, used if it passes the R² gates and has no extended features) → **M5** model tree (`lineartree`) → **placeholder**. The LR/M5 models are trained in the floor-relative frame (y − 360) and shifted back to raw `y_bird` at injection (`_learned_affine_rhs`, M5 `y_split_offset`). The placeholder is a roll: `y ← 360 + 0.35r`, `vx ×0.35`, `vy ×0.5`, `v_bird ← 0.35·vx`, `x` advance, `mod ← 2`. With the agent's `enhsp_ground_placeholder` (passed as `defer_ground_m5`), the LR/M5 step is skipped and the placeholder is always used. |
 | `{SE-collision-platform-effect}` | **whole effect** of `collision_platform` | `platform_collision` (`learn_platform_effects`) | All options snap `y` to the stand line, set `vy ← 0` and start the slide. Tried in order: the LR `v_x` model (same formula for `vx_bird` and `v_bird`) → the learned `v_x` ratio model (n ≥ 5, R² ≥ 0) → heuristic `vx ×0.35`. M5 is never used here. A hard-stop variant (`planning_pessimistic_platform`) exists, but every call site passes `False`. |
 | `{SE-platform-friction}` | the `decrease (vx_…)` friction term in `platform_sliding` and `block_platform_rolling` | `_platform_friction.samples` | Median of the samples; default `10.0` px/s² when there are none. |
 | `{SE-block-push-ratio}` | `vx_block`, `vy_block`, `v_block` assignments in `collision_block` and `collision_block_bounce_off` | `_block_push.samples` (`learn_block_impulse_effects`) | Median of the samples; default `0.18` when there are none. `_block_push` is **not** persisted by `world_model_persistence`, so it starts again from the default on every run. |
@@ -47,11 +70,11 @@ The template is [`pddl_files/base_domain.pddl`](pddl_files/base_domain.pddl). Be
 |------|------|------------|---------------------|
 | `increasing_angle` | process | `?b - bird` | — |
 | `decreasing_force` | process | `?b - bird` | — |
-| `flying` | process | `?b - bird` | — (learned `gravity` via problem init) |
+| `flying` | process | `?b - bird` | floor `{SE-ground-y}` (fixed); learned `gravity` via problem init |
 | `platform_sliding` | process | `?b - bird`, `?pl - platform` | **friction** `{SE-platform-friction}` |
 | `block_platform_rolling` | process | `?bl - block`, `?pl - platform` | **friction** `{SE-platform-friction}` |
 | `agent_movement` | process | `?ea - external_agent` | — |
-| `collision_ground` | event | `?b - bird` | **whole effect** `{SE-collision-ground-effect}` |
+| `collision_ground` | event | `?b - bird` | **whole effect** `{SE-collision-ground-effect}`; floor `{SE-ground-y}` |
 | `explode_bird` | event | `?b - bird` | — |
 | `collision_pig_kill` | event | `?b - bird`, `?p - pig` | — |
 | `collision_block_bounce_off` | event | `?b - bird`, `?bl - block` | **push ratio** `{SE-block-push-ratio}` |
@@ -62,6 +85,7 @@ The template is [`pddl_files/base_domain.pddl`](pddl_files/base_domain.pddl). Be
 | `remove_unsupported_pig` | event | `?bl_bottom - block`, `?p - pig` | — |
 | `collision_block_pig_kill` | event | `?bl - block`, `?p - pig` | — |
 | `collision_platform` | event | `?b - bird`, `?pl - platform` | **whole effect** `{SE-collision-platform-effect}` |
+| `collision_platform_face` | event | `?b - bird`, `?pl - platform` | — |
 | `platform_slide_handoff` | event | `?b - bird`, `?from - platform`, `?to - platform` | — |
 | `platform_slide_stop` | event | `?b - bird`, `?pl - platform` | — |
 | `platform_slide_end` | event | `?b - bird`, `?pl - platform` | — |
@@ -113,7 +137,7 @@ Pull strength ramps down until `set_force` locks it.
 | | |
 |---|---|
 | **Parameters** | `?b - bird` |
-| **Precondition** | `active_bird = bird_id`<br>`bird_released`<br>not `platform_slide_active`<br>`y_bird > 0` |
+| **Precondition** | `active_bird = bird_id`<br>`bird_released`<br>not `platform_slide_active`<br>`y_bird > FLOOR` *(injected `{SE-ground-y}` = 360)* |
 | **Effect** | `y_bird += #t/100 · vy_bird`<br>`vy_bird -= #t/100 · gravity`<br>`x_bird += #t/100 · vx_bird`<br>`mod ← 0` |
 | **Inputs** | bird: `bird_id`, `x_bird`, `y_bird`, `vx_bird`, `vy_bird`, `bird_released`, `platform_slide_active` · global: `active_bird`, `gravity` |
 
@@ -126,12 +150,12 @@ Ballistic flight whenever the bird is released and not sliding.
 | | |
 |---|---|
 | **Parameters** | `?b - bird`, `?pl - platform` |
-| **Precondition** | `active_bird = bird_id`<br>`bird_released`<br>`platform_slide_active(?b)`<br>`bird_sliding(?b, ?pl)`<br>`vx_bird > 0`<br>`x_bird − 0.35r ≤ x_platform + pw/2`<br>`x_bird + 0.35r ≥ x_platform − pw/2` |
-| **Learnt** | `{SE-platform-friction}` — the friction term (median of `kb._platform_friction`, default 10.0) |
-| **Effect** | `y_bird ← line(pl, x_bird) + 0.35r`<br>`vy_bird ← 0`<br>`x_bird += #t/100 · vx_bird`<br>`vx_bird += #t/100 · gravity · platform_slide_accel`<br>`vx_bird -= #t/100 · 10.0` *(injected friction)*<br>`mod ← 0` |
+| **Precondition** | `active_bird = bird_id`<br>`bird_released`<br>`platform_slide_active(?b)`<br>`bird_sliding(?b, ?pl)`<br>`vx_bird > 0`<br>`x_bird − 0.35r ≤ x_platform + pw/2`<br>`x_bird + 2r ≥ x_platform − pw/2` |
+| **Learnt** | `{SE-platform-friction}` — the friction term `F` (median of `kb._platform_friction`, default 10.0; e.g. 16.63) |
+| **Effect** | `y_bird ← line(pl, x_bird) + 0.35r`<br>`vy_bird ← 0`<br>`x_bird += #t/100 · vx_bird`<br>`vx_bird += #t/100 · gravity · platform_slide_accel`<br>`vx_bird -= #t/100 · F` *(injected friction)*<br>`mod ← 0` |
 | **Inputs** | bird: `bird_id`, `x_bird`, `vx_bird`, `bird_radius`, `bird_released`, `platform_slide_active`, `bird_sliding` · platform: `x_platform`, `platform_width`, `platform_line_c`, `platform_slope`, `platform_slide_accel` · global: `active_bird`, `gravity` |
 
-The bird rides the platform's top edge. Slope acceleration and friction act on `vx_bird`.
+The bird rides the platform's top edge. Slope acceleration and friction both act on `vx_bird`; their rates add up, so `d(vx)/dt = gravity · platform_slide_accel − F`.
 
 ---
 
@@ -141,8 +165,8 @@ The bird rides the platform's top edge. Slope acceleration and friction act on `
 |---|---|
 | **Parameters** | `?bl - block`, `?pl - platform` |
 | **Precondition** | `block_slide_active(?bl)`<br>`block_sliding(?bl, ?pl)`<br>`vx_block > 0`<br>`v_block > 0`<br>`x_block − w/2 ≤ x_platform + pw/2`<br>`x_block + w/2 ≥ x_platform − pw/2` |
-| **Learnt** | `{SE-platform-friction}` — the friction term (median of `kb._platform_friction`, default 10.0) |
-| **Effect** | `y_block ← line(pl, x_block) + h/2`<br>`vy_block ← 0`<br>`x_block += #t/100 · vx_block`<br>`vx_block += #t/100 · gravity · platform_slide_accel`<br>`vx_block -= #t/100 · 10.0` *(injected friction)*<br>`v_block ← vx_block`<br>`mod ← 0` |
+| **Learnt** | `{SE-platform-friction}` — the same friction term `F` as `platform_sliding` |
+| **Effect** | `y_block ← line(pl, x_block) + h/2`<br>`vy_block ← 0`<br>`x_block += #t/100 · vx_block`<br>`vx_block += #t/100 · gravity · platform_slide_accel`<br>`vx_block -= #t/100 · F` *(injected friction)*<br>`v_block ← vx_block`<br>`mod ← 0` |
 | **Inputs** | block: `x_block`, `block_width`, `block_height`, `vx_block`, `v_block`, `block_slide_active`, `block_sliding` · platform: `x_platform`, `platform_width`, `platform_line_c`, `platform_slope`, `platform_slide_accel` · global: `gravity` |
 
 A pushed block rolls along a platform top.
@@ -169,12 +193,12 @@ External agents move once the bird has been launched.
 | | |
 |---|---|
 | **Parameters** | `?b - bird` |
-| **Precondition** | `active_bird = bird_id`<br>`bird_released`<br>`y_bird ≤ 0`<br>`vx_bird > 0` |
-| **Learnt** | `{SE-collision-ground-effect}` — **entire effect** replaced: LR → M5 → roll placeholder, from `kb.collision`. Shown here: the current LR. |
-| **Effect** *(injected)* | `x_bird ← 1.0·x − 0.4737·y + 0.0189·vx − 0.0158·vy`<br>`y_bird ← 15.0 − 3.1053·y − 0.0158·vx + 0.0632·vy`<br>`vx_bird ← 1.0·vx`<br>`vy_bird ← −200.0 + 37.7193·y + 0.1579·vx − 1.6316·vy`<br>`mod ← 2` |
+| **Precondition** | `active_bird = bird_id`<br>`bird_released`<br>`y_bird ≤ FLOOR` *(injected `{SE-ground-y}` = 360)*<br>`vx_bird > 0` |
+| **Learnt** | `{SE-collision-ground-effect}` — **entire effect** replaced: LR → M5 → roll placeholder, from `kb.collision`. When the LR is used, each of `x_bird`, `y_bird`, `vx_bird`, `vy_bird` gets an affine function of the pre-contact `(x, y, vx, vy)` in raw PDDL y. Example LR (2026-10-24): |
+| **Effect** *(injected)* | `x_bird ← −34.81 + 0.9989·x + 0.0944·y + 0.0144·vx − 0.0070·vy`<br>`y_bird ← 698.85 + 0.0001·x − 0.9256·y + 0.0055·vx + 0.0064·vy`<br>`vx_bird ← 1.0·vx`<br>`vy_bird ← −1696.27 + 0.0433·x + 4.5555·y − 0.3003·vx − 0.5311·vy`<br>`mod ← 2` |
 | **Inputs** | bird: `bird_id`, `x_bird`, `y_bird`, `vx_bird`, `vy_bird`, `bird_released` · global: `active_bird` |
 
-Learned ground bounce. It fires at `y ≤ 0`, not at the game floor of 360 (known bug #3).
+Learned ground bounce, fired when the bird reaches the game floor (y = 360). The large intercepts come from shifting the floor-relative model back to raw y.
 
 ---
 
@@ -196,11 +220,11 @@ Ends the current bird's shot and moves on to the next bird.
 | | |
 |---|---|
 | **Parameters** | `?b - bird`, `?p - pig` |
-| **Precondition** | `active_bird = bird_id`<br>`v_bird > 0`<br>`(x_bird − x_pig)² + (y_bird − y_pig)² ≤ (r + pig_radius − 4.0)²`<br>not `pig_dead(?p)`<br>`pig_life ≤ v_bird` |
+| **Precondition** | `active_bird = bird_id`<br>`v_bird > 0`<br>`(x_bird − x_pig)² + (y_bird − y_pig)² ≤ (r + pig_radius)²` (touching)<br>not `pig_dead(?p)`<br>`pig_life ≤ v_bird` |
 | **Effect** | `vx_bird`, `vy_bird` ← 2D elastic-collision response, scaled by `2·m_pig/(m_bird + m_pig)`<br>+`pig_dead(?p)`<br>+`pig_killed`<br>`points_score += 5000` |
 | **Inputs** | bird: `bird_id`, `v_bird`, `x_bird`, `y_bird`, `vx_bird`, `vy_bird`, `bird_radius`, `m_bird` · pig: `x_pig`, `y_pig`, `pig_radius`, `m_pig`, `pig_life`, `pig_dead` · global: `active_bird`, `points_score` |
 
-Direct bird–pig hit. The overlap test uses a 4.0 epsilon; the Python sim uses 2.0.
+Direct bird–pig hit. The domain fires on touch (epsilon 0, was 4.0 before 2026-11-04); the Python sim still uses `PIG_HIT_EPSILON = 2.0`.
 
 ---
 
@@ -210,8 +234,8 @@ Direct bird–pig hit. The overlap test uses a 4.0 epsilon; the Python sim uses 
 |---|---|
 | **Parameters** | `?b - bird`, `?bl - block` |
 | **Precondition** | `active_bird = bird_id`<br>`v_bird > 0`<br>AABB overlap: `|x_bird − x_block| ≤ r + w/2`, `|y_bird − y_block| ≤ r + h/2`<br>`block_life > 0`<br>`v_bird ≥ block_stability`<br>`block_life² > (vx_bird² + vy_bird²) · bird_block_damage²` |
-| **Learnt** | `{SE-block-push-ratio}` — the 0.18 factor (median of `kb._block_push`, default 0.18, not persisted) |
-| **Effect** | `vx_block ← 0.18 · vx_bird` *(injected push ratio)*<br>`vy_block ← 0.18 · vy_bird`<br>`v_block ← 0.18 · v_bird`<br>`v_bird ← 0`, `vx_bird ← 0`, `vy_bird ← 0`<br>`bounce_count ← 3` |
+| **Learnt** | `{SE-block-push-ratio}` — the factor `k` (median of `kb._block_push`, default 0.18, not persisted; e.g. 0.0675) |
+| **Effect** | `vx_block ← k · vx_bird` *(injected push ratio)*<br>`vy_block ← k · vy_bird`<br>`v_block ← k · v_bird`<br>`v_bird ← 0`, `vx_bird ← 0`, `vy_bird ← 0`<br>`bounce_count ← 3` |
 | **Inputs** | bird: `bird_id`, `v_bird`, `x_bird`, `y_bird`, `vx_bird`, `vy_bird`, `bird_radius`, `bird_block_damage(?b,?bl)` · block: `x_block`, `y_block`, `block_width`, `block_height`, `block_life`, `block_stability` · global: `active_bird` |
 
 The bird can't break the block: it stops dead and pushes the block.
@@ -224,8 +248,8 @@ The bird can't break the block: it stops dead and pushes the block.
 |---|---|
 | **Parameters** | `?b - bird`, `?bl - block` |
 | **Precondition** | `active_bird = bird_id`<br>`v_bird > 0`<br>AABB overlap (as above)<br>`block_life > 0`<br>`block_life² ≤ (vx_bird² + vy_bird²) · bird_block_damage²` |
-| **Learnt** | `{SE-block-push-ratio}` — the 0.18 factor (median of `kb._block_push`, default 0.18, not persisted) |
-| **Effect** | `vx_block ← 0.18 · vx_bird` *(injected push ratio)*<br>`vy_block ← 0.18 · vy_bird`<br>`v_block ← 0.18 · v_bird`<br>`bounce_count ← 3` |
+| **Learnt** | `{SE-block-push-ratio}` — the same factor `k` as `collision_block_bounce_off` |
+| **Effect** | `vx_block ← k · vx_bird` *(injected push ratio)*<br>`vy_block ← k · vy_bird`<br>`v_block ← k · v_bird`<br>`bounce_count ← 3` |
 | **Inputs** | bird: `bird_id`, `v_bird`, `x_bird`, `y_bird`, `vx_bird`, `vy_bird`, `bird_radius`, `bird_block_damage(?b,?bl)` · block: `x_block`, `y_block`, `block_width`, `block_height`, `block_life` · global: `active_bird` |
 
 The bird breaks through. `bounce_count ← 3` ends its shot, via `explode_bird`. Block life is *not* reduced.
@@ -302,12 +326,25 @@ A moving block (pushed or rolling) crushes a pig.
 | | |
 |---|---|
 | **Parameters** | `?b - bird`, `?pl - platform` |
-| **Precondition** | `active_bird = bird_id`<br>`bird_released`<br>not `platform_slide_active(?b)`<br>`v_bird > 0`<br>`|x_bird − x_platform| ≤ 1.1r + pw/2`<br>`y_bird + r ≥ line(pl, x_bird) − platform_height`<br>`y_bird − r ≤ line(pl, x_bird)`<br>`y_bird > line(pl, x_bird) + 0.35r` (approach from above) |
-| **Learnt** | `{SE-collision-platform-effect}` — **entire effect** replaced. `vx_bird` and `v_bird` come from: LR `v_x` → learned ratio → heuristic ×0.35, from `kb.platform_collision`. The snap, `vy ← 0` and slide-start lines are always present. Shown here: the current learned value, 1.0·vx. |
-| **Effect** *(injected)* | `y_bird ← line(pl, x_bird) + 0.35r`<br>`vx_bird ← 1.0 · vx_bird`<br>`v_bird ← 1.0 · vx_bird`<br>`vy_bird ← 0`<br>+`platform_slide_active(?b)`<br>+`bird_sliding(?b, ?pl)`<br>`mod ← 2` |
+| **Precondition** | `active_bird = bird_id`<br>`bird_released`<br>not `platform_slide_active(?b)`<br>`v_bird > 0`<br>`vy_bird < 0`<br>`|x_bird − x_platform| ≤ pw/2` (centre over the platform; corner contact is a side hit)<br>`y_bird + r ≥ line(pl, x_bird) − platform_height`<br>`y_bird − 2r ≤ line(pl, x_bird)`<br>`y_bird > line(pl, x_bird) + 0.35r` (approach from above) |
+| **Learnt** | `{SE-collision-platform-effect}` — **entire effect** replaced. `vx_bird` and `v_bird` come from: LR `v_x` → learned ratio → heuristic ×0.35, from `kb.platform_collision`. The snap, `vy ← 0` and slide-start lines are always present. Shown with the ratio form `s` (heuristic 0.35, as on 2026-10-24); the LR form puts an affine function of `(x, y, vx, vy)` in its place. |
+| **Effect** *(injected)* | `y_bird ← line(pl, x_bird) + 0.35r`<br>`vx_bird ← s · vx_bird`<br>`v_bird ← s · vx_bird`<br>`vy_bird ← 0`<br>+`platform_slide_active(?b)`<br>+`bird_sliding(?b, ?pl)`<br>`mod ← 2` |
 | **Inputs** | bird: `bird_id`, `x_bird`, `y_bird`, `v_bird`, `vx_bird`, `bird_radius`, `bird_released`, `platform_slide_active` · platform: `x_platform`, `platform_width`, `platform_height`, `platform_line_c`, `platform_slope` · global: `active_bird` |
 
 First landing on a platform; the bird switches to slide mode.
+
+---
+
+### `collision_platform_face`
+
+| | |
+|---|---|
+| **Parameters** | `?b - bird`, `?pl - platform` |
+| **Precondition** | `active_bird = bird_id`<br>`bird_released`<br>not `platform_slide_active(?b)`<br>`v_bird > 0`<br>`bounce_count < 3`<br>contact box: `|x_bird − x_platform| ≤ pw/2 + 2r`, `line(pl, x_bird) − platform_height + 4 < y_bird < line(pl, x_bird) + 2r`<br>**one of:**<br>• left face: `x_bird < x_platform − pw/2`, `vx_bird > 0`, and (`vy_bird ≥ 0` **or** `y_bird ≤ line(pl, x_bird) + 0.35r`)<br>• right face: `x_bird > x_platform + pw/2`, `vx_bird < 0`, and the same landing exclusion<br>• underside: `y_bird < line(pl, x_bird)`, `vy_bird > 0` |
+| **Effect** | `bounce_count ← 3` (then `explode_bird` ends the shot) |
+| **Inputs** | bird: `bird_id`, `x_bird`, `y_bird`, `v_bird`, `vx_bird`, `vy_bird`, `bird_radius`, `bounce_count`, `bird_released`, `platform_slide_active` · platform: `x_platform`, `platform_width`, `platform_height`, `platform_line_c`, `platform_slope` · global: `active_bird` |
+
+The bird hits a platform's left face, right face or underside and the shot ends. Each branch requires the bird to move into that face, so a bird sliding off an edge does not trigger the far face, and a bird descending through the landing window is left to `collision_platform`. Before this event a bird arriving below the top line passed straight through the platform (t04 plans that clipped the roof corner or entered the pig platform's side). Thresholds (2r reach and top clearance, soft bottoms 4 px) are fitted to 754 logged t04 shots with `scripts/fit_contact_geometry.py`: outcome balanced accuracy 0.91 vs 0.56 for the previous rules. (The 'contact 7–10 px out' seen in GT logs is the detector's +6 px slack in `is_platform_collision`, not physics.)
 
 ---
 
@@ -342,9 +379,9 @@ Friction stops the bird on the platform, which ends the shot. The slide flags st
 | | |
 |---|---|
 | **Parameters** | `?b - bird`, `?pl - platform` |
-| **Precondition** | `platform_slide_active(?b)`<br>`bird_sliding(?b, ?pl)`<br>( not `platform_has_next(?pl)` **and** `x_bird − 0.35r > x_platform + pw/2` ) **or** `x_bird + 0.35r < x_platform − pw/2` |
+| **Precondition** | `platform_slide_active(?b)`<br>`bird_sliding(?b, ?pl)`<br>( not `platform_has_next(?pl)` **and** `x_bird − 0.35r > x_platform + pw/2` ) **or** ( `vx_bird < 0` **and** `x_bird + 0.35r < x_platform − pw/2` ) |
 | **Effect** | −`platform_slide_active(?b)`<br>−`bird_sliding(?b, ?pl)` |
-| **Inputs** | bird: `x_bird`, `bird_radius`, `platform_slide_active`, `bird_sliding` · platform: `x_platform`, `platform_width`, `platform_has_next` |
+| **Inputs** | bird: `x_bird`, `vx_bird`, `bird_radius`, `platform_slide_active`, `bird_sliding` · platform: `x_platform`, `platform_width`, `platform_has_next` |
 
 The bird slides off the platform edge and `flying` takes over again.
 

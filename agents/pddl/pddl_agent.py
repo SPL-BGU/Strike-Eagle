@@ -85,6 +85,9 @@ from agents.pddl.pddl_files.pddl_parser import (
     mode_b_scaled_mag,
 )
 from agents.pddl.pivot_aim_shadow import PivotAimShadow
+from agents.pddl.angle_dial_complete_lr import AngleDialCompleteLR
+
+AIM_MODELS = ("calibrator", "pivot", "dial_lr")
 from src.client.agent_client import GameState
 from agents.pddl.metrics import calculate_rmse, calculate_impact_rmse
 
@@ -109,10 +112,24 @@ ENHSP_ROLL_PASS_A_TIMEOUT_SEC = 300.0
 ENHSP_DELTA_PLANNING = 2.0
 # Plan-cost / makespan cap (-dl) with (:metric minimize (total-time)); None = omit.
 ENHSP_PLAN_COST_BOUND = 400.0
-# ENHSP force search is pinned to full force: SB launch speed saturates at the Mode-B
-# pullback for every force in [0.65, 1.0] (measured |v| 175-199 at f=0.65-0.8 vs
-# planned 117-144, run_20261018_090303), so partial-force plans always overshoot.
-ENHSP_FORCE_MIN = FORCE_MAX
+# ENHSP force search is pinned to full force. SB launch speed saturates at the Mode-B
+# pullback for every force we can execute: run_20261104_101651 measured |v|=180.7 at
+# f=0.9 vs 180.9 at f=1.0 (all logs: ~178-182 for f=0.3-1.0), while the domain's
+# pa-twang models v_bird*force. Partial-force plans were 10% slow in the model and
+# overshot (t04 levels 15/16: ground past the pig on every attempt).
+# 2026-11-07: unpinned — partial force is required by single_force t06 (pig in a
+# roofed cup is only reachable by a ~0.81-0.86 speed lob). Range FORCE_MIN..FORCE_MAX
+# (0.5..1.0) in FORCE_RATE (0.1) steps. Executor saturation above still applies.
+ENHSP_FORCE_MIN = FORCE_MIN
+# Forward-sim launch speed: SB |v| is flat in both angle and force (180.3-182.5 for
+# θ=9-81°, f=0.9-1.0 in run_20261104_101651), so the sim uses the learned v_bird like
+# the domain does. The BamBirds angle×scale×force model mispredicted by up to ±14.
+# Sim speed = learned v_bird × force (same as the domain's pa-twang), so partial-force
+# plans are simulated short rather than at full speed.
+SIM_LAUNCH_SPEED_SATURATED = True
+# Domain force_rate per PDDL time unit. ENHSP only decides every -dp units, so the
+# per-unit rate is FORCE_RATE / -dp to make each decision step exactly FORCE_RATE.
+ENHSP_FORCE_RATE_PER_UNIT = FORCE_RATE / ENHSP_DELTA_PLANNING
 # Platform inject labels too weak to trust sim-predicted slide-to-pig kills without sim_search.
 _UNTRUSTED_PLATFORM_INJECT_FOR_SLIDE_KILL = frozenset({
     "slide_placeholder",
@@ -151,7 +168,7 @@ def _apply_test_force_clamp(actions, planned_force, current_phase, agent):
     """
     if (
         current_phase != "test"
-        or not getattr(agent, "test_force_clamp_to_full", True)
+        or not getattr(agent, "test_force_clamp_to_full", False)
     ):
         return actions, planned_force
     clamp_min = float(getattr(agent, "test_force_clamp_min", 1.0))
@@ -211,6 +228,7 @@ class PDDLAgent(BaselineAgent):
                  force_learning_min_samples: int = 5,
                  platform_aim_override: bool = False,
                  block_aim_override: bool = False,
+                 block_aim_fallback: bool = False,
                  planner_roll_block_only: bool = False,  # Disabled - use full problem with pig
                  disable_sim_override: bool = False,
                  planner_only: bool = True,
@@ -232,13 +250,16 @@ class PDDLAgent(BaselineAgent):
                  angle_residual_calibration_path: str = "angle_residual_calibration.json",
                  angle_residual_bootstrap_path: str = DEFAULT_BOOTSTRAP_PATH,
                  angle_residual_live_update: bool = True,
+                 # Release-pixel model: "calibrator" (ε table + AngleCalibrator),
+                 # "pivot" (PivotAimShadow) or "dial_lr" (AngleDialCompleteLR).
+                 aim_model: str = "calibrator",
                  # TEST-phase force clamp (Mode-B actuator floor mitigation).
                  # See run_20260927_102019: force-velocity LR never converged
                  # (R²≈0), planner picked force<1.0 for TEST, actuator's ~72px
                  # scaled_mag floor produced |v|≈176 anyway → 0/8 test wins.
                  # Default clamps to force=1.0 in TEST only; TRAIN keeps
                  # exploring so the LR has a chance to converge.
-                 test_force_clamp_to_full: bool = True,
+                 test_force_clamp_to_full: bool = False,
                  test_force_clamp_min: float = 1.0,
                  override_force: float = None,
                  # Brute force angle search mode - exhaustively search all angles
@@ -326,6 +347,8 @@ class PDDLAgent(BaselineAgent):
         self.angle_calibrator = AngleCalibrator()
         # Log-only sidecar: learned launch pivot; never changes the release point.
         self.pivot_shadow = PivotAimShadow()
+        # Log-only sidecar: unconstrained LR (θ, mag, sling box) → release pixel.
+        self.dial_lr_shadow = AngleDialCompleteLR()
         self._last_planned_angle = None
         self._last_planned_force = 1.0
         self._last_plan_uses_ground = False
@@ -372,6 +395,7 @@ class PDDLAgent(BaselineAgent):
         self.force_learning_min_samples = force_learning_min_samples
         self.platform_aim_override = platform_aim_override
         self.block_aim_override = block_aim_override
+        self.block_aim_fallback = bool(block_aim_fallback)
         self.planner_roll_block_only = bool(planner_roll_block_only)
         self.planner_only = planner_only
         self.disable_sim_override = disable_sim_override
@@ -620,6 +644,10 @@ class PDDLAgent(BaselineAgent):
 
         self.angle_residual_correction = bool(angle_residual_correction)
         self.angle_residual_live_update = bool(angle_residual_live_update)
+        if aim_model not in AIM_MODELS:
+            raise ValueError(f"aim_model must be one of {AIM_MODELS}, got {aim_model!r}")
+        self.aim_model = aim_model
+        self._last_aim_source = "calibrator"
         # TEST-phase force clamp (see class docstring above).
         self.test_force_clamp_to_full = bool(test_force_clamp_to_full)
         self.test_force_clamp_min = float(test_force_clamp_min)
@@ -685,10 +713,12 @@ class PDDLAgent(BaselineAgent):
             f"planner_only={getattr(self, 'planner_only', '?')} | "
             f"disable_narrow_sim_gate={getattr(self, 'disable_narrow_sim_gate', '?')} | "
             f"angle_residual_correction={getattr(self, 'angle_residual_correction', '?')} | "
+            f"aim_model={getattr(self, 'aim_model', '?')} | "
             f"enhsp_timeout_sec={getattr(self, 'enhsp_timeout_sec', '?')} | "
             f"use_generalization_protocol={getattr(self, 'use_generalization_protocol', '?')} | "
             f"platform_aim_override={getattr(self, 'platform_aim_override', '?')} | "
             f"block_aim_override={getattr(self, 'block_aim_override', '?')} | "
+            f"block_aim_fallback={getattr(self, 'block_aim_fallback', '?')} | "
             f"planner_roll_block_only={getattr(self, 'planner_roll_block_only', '?')} | "
             f"test_force_clamp_to_full={getattr(self, 'test_force_clamp_to_full', '?')} "
             f"(min={getattr(self, 'test_force_clamp_min', '?')}) | "
@@ -913,7 +943,13 @@ class PDDLAgent(BaselineAgent):
         domain ``v_bird×force``. Falls back to the linear LR model when
         angle is unknown. ``angle_deg`` is the expected in-game flight
         angle (execution-aligned, not raw ENHSP dial).
+
+        With ``SIM_LAUNCH_SPEED_SATURATED`` the game's measured speed is
+        flat in angle, so this returns ``v_full × force`` (learned v_bird scaled
+        like the domain's pa-twang).
         """
+        if SIM_LAUNCH_SPEED_SATURATED:
+            return float(v_full) * float(force)
         if angle_deg is not None:
             from agents.pddl.pddl_files.bambirds_shot_helper import (
                 angle_to_velocity,
@@ -2129,8 +2165,18 @@ class PDDLAgent(BaselineAgent):
                 f"[PDDL] Gap-clearance nudge: angle {angle:.1f}° → {exec_angle:.1f}° "
                 f"({gap_nudge:+.1f}°) to avoid top-platform hits from launch overshoot"
             )
+        # Learned aim model maps flight angle → pixel directly, so it replaces both the
+        # ε(dial) residual and the AngleCalibrator. Falls back to them until it is fitted.
+        aim_shadow = None
+        if self.aim_model != "calibrator" and self.override_angle is None:
+            aim_shadow = self._aim_model_shadow()
+            if aim_shadow is not None and not aim_shadow.ready:
+                print(f"[AIM MODEL] {self.aim_model} not fitted yet — using calibrator for this shot")
+                aim_shadow = None
+        self._last_aim_source = self.aim_model if aim_shadow is not None else "calibrator"
         if (
-            self.angle_residual_correction
+            aim_shadow is None
+            and self.angle_residual_correction
             and self.override_angle is None
             and not self.event_determinism_mode
             and self._angle_residual_table is not None
@@ -2174,10 +2220,23 @@ class PDDLAgent(BaselineAgent):
             speed_at_force=self._speed_at_force,
         )
         pddl_flight_deg = planned_launch["flight_angle_deg"]
-        release_point = pddl_shot_to_release_point(
-            self.tp, sling, exec_angle, planned_force,
-            angle_calibrator=self.angle_calibrator,
-        )
+        if aim_shadow is not None:
+            from src.utils.point2D import Point2D
+            target_flight = pddl_flight_angle_deg(exec_angle)
+            mag = mode_b_scaled_mag(float(sling.height), planned_force)
+            rx, ry = aim_shadow.release_for(
+                target_flight, float(sling.X), float(sling.Y), float(sling.height), mag,
+            )
+            release_point = Point2D(rx, ry)
+            print(
+                f"[AIM MODEL] {self.aim_model}: flight target {target_flight:.2f}° "
+                f"mag={mag:.1f}px → release ({rx}, {ry})"
+            )
+        else:
+            release_point = pddl_shot_to_release_point(
+                self.tp, sling, exec_angle, planned_force,
+                angle_calibrator=self.angle_calibrator,
+            )
         override = getattr(self, "_release_nudge_delta", None)
         if override is not None:
             from src.utils.point2D import Point2D
@@ -2257,6 +2316,14 @@ class PDDLAgent(BaselineAgent):
             )
         except Exception as e:
             print(f"[PIVOT SHADOW] pre-shot log failed: {e}")
+        try:
+            self.dial_lr_shadow.log_pre_shot(
+                sling, int(release_point.X), int(release_point.Y),
+                planned_flight_deg=intended_flight_deg,
+                mag_px=mode_b_scaled_mag(float(sling.height), planned_force),
+            )
+        except Exception as e:
+            print(f"[ANGLE DIAL LR] pre-shot log failed: {e}")
         print(f"[DEBUG] Release point (screen): ({release_point.X}, {release_point.Y})")
         print("[DEBUG] Calling shoot_and_record_ground_truth()...")
         batch_gt = self.ar.shoot_and_record_ground_truth(release_point.X, release_point.Y, 0, 0, 1, 0)
@@ -2570,12 +2637,16 @@ class PDDLAgent(BaselineAgent):
                     f"[sim vs GT — the number that matters]"
                 )
             print(f"[SHOT DIAG POST] verdict: {verdict}")
-            self._update_angle_residual_live(
-                command_dial=float(diag["exec_angle"]),
-                angle_err_deg=float(angle_err),
-                pos_err_sim=float(pos_err_sim),
-                force=float(diag["force"]),
-            )
+            if self._last_aim_source != "calibrator":
+                # The dial did not drive this shot, so its error says nothing about ε(dial).
+                print(f"[ANGLE RESIDUAL] live update skipped: shot aimed by {self._last_aim_source}")
+            else:
+                self._update_angle_residual_live(
+                    command_dial=float(diag["exec_angle"]),
+                    angle_err_deg=float(angle_err),
+                    pos_err_sim=float(pos_err_sim),
+                    force=float(diag["force"]),
+                )
 
         if should_learn and len(first_segment) >= 2:
             self.learn_flight_physics(first_segment, force_scale=planned_force)
@@ -2646,6 +2717,10 @@ class PDDLAgent(BaselineAgent):
                 self.pivot_shadow.observe(launch["theta_deg"], fit_frames=launch.get("fit_frames"))
             except Exception as e:
                 print(f"[PIVOT SHADOW] observe failed: {e}")
+            try:
+                self.dial_lr_shadow.observe(launch["theta_deg"], fit_frames=launch.get("fit_frames"))
+            except Exception as e:
+                print(f"[ANGLE DIAL LR] observe failed: {e}")
 
             self._log_sim_vs_game_comparison(
                 event_indexes_by_event,
@@ -5170,6 +5245,10 @@ class PDDLAgent(BaselineAgent):
                 return False
         return True
 
+    def _aim_model_shadow(self):
+        """Learned release-pixel model selected by ``aim_model`` (None for calibrator)."""
+        return {"pivot": self.pivot_shadow, "dial_lr": self.dial_lr_shadow}.get(self.aim_model)
+
     def _gap_clearance_execution_nudge(self, problem_data: dict, sim: dict) -> float:
         """Dial-angle nudge for gap/over-flight plans on platform levels."""
         if not getattr(self, "_allow_gap_clearance_nudge", True):
@@ -5953,7 +6032,7 @@ class PDDLAgent(BaselineAgent):
             max_forces = None
             if (
                 self._current_level_phase() == "test"
-                and getattr(self, "test_force_clamp_to_full", True)
+                and getattr(self, "test_force_clamp_to_full", False)
             ):
                 planned_force = float(getattr(self, "test_force_clamp_min", 1.0))
                 max_forces = 1
@@ -6339,6 +6418,7 @@ class PDDLAgent(BaselineAgent):
             force_max=FORCE_MAX,
             indirect_roll_block_key=self._indirect_roll_block_goal_key(problem_data),
             plan_cost_bound=ENHSP_PLAN_COST_BOUND,
+            force_rate=ENHSP_FORCE_RATE_PER_UNIT,
             goal_pig_data=sim_problem_data,  # Pass original data with pig for goal
         )
         print("[PDDL DEBUG] Problem file written")
@@ -6431,7 +6511,6 @@ class PDDLAgent(BaselineAgent):
             self._log_enhsp_stats(
                 pass_label, enhsp_status, result.stdout, time.time() - enhsp_t0,
             )
-
             if "unsolvable" in planner_output.lower():
                 print("[PDDL DEBUG] *** PLANNER REPORTED: Problem unsolvable ***")
                 print(f"[PDDL DEBUG] Planner output: {planner_output[:300]}")
@@ -6466,7 +6545,7 @@ class PDDLAgent(BaselineAgent):
             print("[PDDL DEBUG] Parsing solution...")
             actions = parse_solution_to_actions(
                 'solution.pddl', planner_max, PDDL_ANGLE_RATE,
-                force_min=ENHSP_FORCE_MIN, force_rate=FORCE_RATE,
+                force_min=ENHSP_FORCE_MIN, force_rate=ENHSP_FORCE_RATE_PER_UNIT,
             )
             planned_force_ext, planned_angle = _extract_force_angle(actions)
             planned_force_check = float(planned_force_ext) if planned_force_ext is not None else 1.0
@@ -6928,10 +7007,12 @@ class PDDLAgent(BaselineAgent):
                         "[PDDL DEBUG] Planner failed — fallback grid disabled; "
                         "using block / platform-top or pig ballistic angle"
                     )
-                fallback_angle = self._block_ballistic_fallback_angle(
-                    problem_data, bird_objects,
-                    sling=sling, vision=vision, ref_angle_guess=ref_guess,
-                )
+                fallback_angle = None
+                if getattr(self, "block_aim_fallback", False):
+                    fallback_angle = self._block_ballistic_fallback_angle(
+                        problem_data, bird_objects,
+                        sling=sling, vision=vision, ref_angle_guess=ref_guess,
+                    )
                 if fallback_angle is not None:
                     self._last_plan_source = "block_aim_ff"
                 else:

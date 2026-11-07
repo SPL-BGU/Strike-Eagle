@@ -32,6 +32,7 @@ class AgentThread(threading.Thread):
                  force_learning_min_samples: int = 5,
                  platform_aim_override: bool = False,
                  block_aim_override: bool = False,
+                 block_aim_fallback: bool = False,
                  planner_roll_block_only: bool = False,  # Disabled - use full problem with pig
                  disable_sim_override: bool = True,
                  planner_only: bool = True,
@@ -53,7 +54,8 @@ class AgentThread(threading.Thread):
                  angle_residual_calibration_path: str = "angle_residual_calibration.json",
                  angle_residual_bootstrap_path: str = "event_determinism_results.json",
                  angle_residual_live_update: bool = True,
-                 test_force_clamp_to_full: bool = True,
+                 aim_model: str = "calibrator",
+                 test_force_clamp_to_full: bool = False,
                  test_force_clamp_min: float = 1.0,
                  override_angle: float = None,
                  override_force: float = None,
@@ -116,6 +118,7 @@ class AgentThread(threading.Thread):
         self.force_learning_min_samples = force_learning_min_samples
         self.platform_aim_override = platform_aim_override
         self.block_aim_override = block_aim_override
+        self.block_aim_fallback = block_aim_fallback
         self.planner_roll_block_only = planner_roll_block_only
         self.disable_sim_override = disable_sim_override
         self.planner_only = planner_only
@@ -134,6 +137,7 @@ class AgentThread(threading.Thread):
         self.event_determinism_repeats = event_determinism_repeats
         self.event_determinism_save = event_determinism_save
         self.angle_residual_correction = angle_residual_correction
+        self.aim_model = aim_model
         self.angle_residual_calibration_path = angle_residual_calibration_path
         self.angle_residual_bootstrap_path = angle_residual_bootstrap_path
         self.angle_residual_live_update = angle_residual_live_update
@@ -181,6 +185,7 @@ class AgentThread(threading.Thread):
             force_learning_min_samples=self.force_learning_min_samples,
             platform_aim_override=self.platform_aim_override,
             block_aim_override=self.block_aim_override,
+            block_aim_fallback=self.block_aim_fallback,
             planner_roll_block_only=self.planner_roll_block_only,
             disable_sim_override=self.disable_sim_override,
             planner_only=self.planner_only,
@@ -202,6 +207,7 @@ class AgentThread(threading.Thread):
             angle_residual_calibration_path=self.angle_residual_calibration_path,
             angle_residual_bootstrap_path=self.angle_residual_bootstrap_path,
             angle_residual_live_update=self.angle_residual_live_update,
+            aim_model=self.aim_model,
             test_force_clamp_to_full=self.test_force_clamp_to_full,
             test_force_clamp_min=self.test_force_clamp_min,
             override_angle=self.override_angle,
@@ -230,6 +236,7 @@ def main(agent_configs,
          force_learning_min_samples: int = 5,
          platform_aim_override: bool = False,
          block_aim_override: bool = False,
+         block_aim_fallback: bool = False,
          planner_roll_block_only: bool = False,  # Disabled - use full problem with pig
          disable_sim_override: bool = True,
          planner_only: bool = True,
@@ -251,7 +258,8 @@ def main(agent_configs,
          angle_residual_calibration_path: str = "angle_residual_calibration.json",
          angle_residual_bootstrap_path: str = "event_determinism_results.json",
          angle_residual_live_update: bool = True,
-         test_force_clamp_to_full: bool = True,
+         aim_model: str = "calibrator",
+         test_force_clamp_to_full: bool = False,
          test_force_clamp_min: float = 1.0,
          override_angle: float = None,
          override_force: float = None,
@@ -318,6 +326,7 @@ def main(agent_configs,
             force_learning_min_samples=force_learning_min_samples,
             platform_aim_override=platform_aim_override,
             block_aim_override=block_aim_override,
+            block_aim_fallback=block_aim_fallback,
             planner_roll_block_only=planner_roll_block_only,
             disable_sim_override=disable_sim_override,
             planner_only=planner_only,
@@ -339,6 +348,7 @@ def main(agent_configs,
             angle_residual_calibration_path=angle_residual_calibration_path,
             angle_residual_bootstrap_path=angle_residual_bootstrap_path,
             angle_residual_live_update=angle_residual_live_update,
+            aim_model=aim_model,
             test_force_clamp_to_full=test_force_clamp_to_full,
             test_force_clamp_min=test_force_clamp_min,
             override_angle=override_angle,
@@ -529,6 +539,14 @@ Examples:
                         action="store_false",
                         help="(default) Use ENHSP planner instead of block-aim FF")
 
+    parser.set_defaults(block_aim_fallback=False)
+    parser.add_argument("--block-aim-fallback", dest="block_aim_fallback",
+                        action="store_true",
+                        help="When ENHSP fails, aim ballistically at a block first (plan source block_aim_ff)")
+    parser.add_argument("--no-block-aim-fallback", dest="block_aim_fallback",
+                        action="store_false",
+                        help="(default) Skip the block-aim fallback; use platform-top / pig ballistic fallback")
+
     parser.set_defaults(planner_roll_block_only=False)  # Disabled - use full problem with pig
     parser.add_argument("--planner-roll-block-only", dest="planner_roll_block_only",
                         action="store_true",
@@ -646,19 +664,25 @@ Examples:
     parser.add_argument("--no-angle-residual-live-update", dest="angle_residual_live_update",
                         action="store_false",
                         help="Do not write live ε updates during normal play")
+    parser.add_argument("--aim-model", choices=("calibrator", "pivot", "dial_lr"),
+                        default="calibrator",
+                        help="Release-pixel model: calibrator (ε table + AngleCalibrator, default), "
+                             "pivot (learned launch pivot) or dial_lr (angle dial complete LR). "
+                             "Learned models replace ε + calibrator once fitted; ε live updates "
+                             "are skipped on shots they aim")
 
     # TEST-phase force clamp (Mode-B actuator floor mitigation).
     # See run_20260927_102019: SB's release mapping floors scaled_mag at ~72 px,
     # so force<1.0 still delivers |v|≈176. Planner picks force=0.6/0.8 for TEST,
     # sim expects short trajectory, actual overshoots. 0/8 TEST wins that run.
-    parser.set_defaults(test_force_clamp_to_full=True)
+    parser.set_defaults(test_force_clamp_to_full=False)
     parser.add_argument("--test-force-clamp-to-full", dest="test_force_clamp_to_full",
                         action="store_true",
-                        help="(default) Clamp planner force to --test-force-clamp-min in TEST "
+                        help="Clamp planner force to --test-force-clamp-min in TEST "
                              "phase (Mode-B actuator floor mitigation; TRAIN unaffected)")
     parser.add_argument("--allow-partial-force-in-test", dest="test_force_clamp_to_full",
                         action="store_false",
-                        help="Let ENHSP pick force<1.0 in TEST too (A/B: measure Mode-B overshoot)")
+                        help="(default) Let ENHSP pick force<1.0 in TEST too")
     parser.add_argument("--test-force-clamp-min", type=float, default=1.0, metavar="F",
                         help="Force floor applied in TEST when clamp is active (default: 1.0)")
 
@@ -730,6 +754,7 @@ Examples:
         force_learning_min_samples=args.force_min_samples,
         platform_aim_override=args.platform_aim_override,
         block_aim_override=args.block_aim_override,
+        block_aim_fallback=args.block_aim_fallback,
         planner_roll_block_only=args.planner_roll_block_only,
         disable_sim_override=args.disable_sim_override,
         planner_only=args.planner_only,
@@ -751,6 +776,7 @@ Examples:
         angle_residual_calibration_path=args.angle_residual_calibration,
         angle_residual_bootstrap_path=args.angle_residual_bootstrap,
         angle_residual_live_update=args.angle_residual_live_update,
+        aim_model=args.aim_model,
         test_force_clamp_to_full=args.test_force_clamp_to_full,
         test_force_clamp_min=args.test_force_clamp_min,
         override_angle=args.override_angle,

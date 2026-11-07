@@ -131,8 +131,10 @@ def parse_solution(text: str, globals_dict: dict[str, float]):
         raise ValueError("No pa-twang action in solution.pddl")
 
     dial = max_angle - twang_t * angle_rate
-    force = FORCE_MAX - (set_force_t or 0.0) * FORCE_RATE
-    force = max(0.2, min(1.0, force))
+    force_rate = float(globals_dict.get("force_rate", FORCE_RATE))
+    force = FORCE_MAX - (set_force_t or 0.0) * force_rate
+    force = FORCE_MAX - round((FORCE_MAX - force) / FORCE_RATE) * FORCE_RATE
+    force = max(pddl_parser.FORCE_MIN, min(FORCE_MAX, force))
     return dial, force, plan_lines
 
 

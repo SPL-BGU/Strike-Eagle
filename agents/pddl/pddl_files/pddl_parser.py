@@ -13,7 +13,7 @@ from agents.pddl.pddl_files.events.learn_events import m5_collision_leaves_for_p
 COLLISION_INJECT_DEBUG = True
 
 # Force search constants (joint angle × force PDDL planning)
-FORCE_MIN = 0.6
+FORCE_MIN = 0.5
 FORCE_MAX = 1.0
 FORCE_RATE = 0.1
 # PDDL increasing_angle: degrees per planning time unit (ENHSP dial discretisation).
@@ -493,6 +493,30 @@ def _rolling_lr_vx_r2(lr_models: dict) -> Optional[float]:
         return None
 
 
+def _platform_vx_ratio_usable(vx_entry: dict) -> bool:
+    """Whether a learned platform v_x ratio may replace the 0.35 heuristic.
+
+    ``ratio_slide`` is fitted only on forward slide landings (retention 0.25-1.05,
+    small post v_y), so its mean ratio is usable even when R² < 0: one constant
+    cannot explain per-shot retention spread (0.4-0.97), but the mean is what
+    ENHSP needs (run_20261107_121814: ratio 0.50 at R² -0.46 was rejected, the
+    0.35 heuristic made 22/40 rolling_t02 levels unsolvable). ``ratio_all`` mixes
+    in non-slide contacts, so it keeps the R² ≥ 0 gate.
+    """
+    from agents.pddl.pddl_files.events.learn_events import PLATFORM_VX_RATIO_MIN_SAMPLES
+
+    vx_entry = vx_entry or {}
+    kind = str(vx_entry.get("_vx_model_kind") or "")
+    if not kind.startswith("ratio"):
+        return False
+    if int(vx_entry.get("_vx_ratio_n") or 0) < PLATFORM_VX_RATIO_MIN_SAMPLES:
+        return False
+    if kind == "ratio_slide":
+        return True
+    r2 = vx_entry.get("r2")
+    return r2 is None or float(r2) >= 0.0
+
+
 def _rolling_lr_good_for_pddl(
     lr_models: dict,
     min_vx_r2: float = PDDL_PLATFORM_LR_MIN_VX_R2,
@@ -595,15 +619,8 @@ def _planning_surface_lr_models(kb: dict, n_samples: int = 0):
     # Slide-filtered v_x ratio: R² on a constant-ratio model is often low even when
     # the retention factor is usable for ENHSP (run_20260918: v_x R²≈0.27, n=9 →
     # heuristic 0.5 inject and "Problem unsolvable" on rolling_t02_00004).
-    # CRITICAL: Reject negative R² - means model is worse than predicting the mean,
-    # often due to mixed slide/bounce data polluting the ratio estimate.
-    ratio_n = int(vx_entry.get("_vx_ratio_n") or 0)
-    vx_r2 = _rolling_lr_vx_r2(pddl_models)
-    if (
-        vx_kind.startswith("ratio")
-        and ratio_n >= PLATFORM_VX_RATIO_MIN_SAMPLES
-        and (vx_r2 is None or vx_r2 >= 0.0)  # Reject negative R²
-    ):
+    # See _platform_vx_ratio_usable for which ratio kinds keep the R² ≥ 0 gate.
+    if _platform_vx_ratio_usable(vx_entry):
         return pddl_models, "lr_pddl_vx_ratio"
 
     sim_models = kb.get("lr_models") or {}
@@ -2522,6 +2539,13 @@ MODE_B_MAG_MULTIPLIER = 2.0
 # vs ~18 px observed in [MODE B DIAG] / game DragDetails). Without this, multiplier
 # alone cannot help when base_mag = sling_h * 5 * v_portion collapses to ~2 px.
 MODE_B_MIN_MAG_AT_FULL_FORCE = 90.0
+# Partial force (force < FORCE_MAX) uses the pre-Mode-B short pull: pull = 19 px × force.
+# SB launch speed saturates at a ~18-19 px pull, so the long Mode-B pull (90 px × force)
+# fires every partial force at full speed (|v|≈180, all logs 2026-08-23 → 2026-11-07).
+# The 19 px scale is what run_20260822_* used (sling.height 38 × 0.5): force 0.85 →
+# 16 px → |v|≈150-165, force 0.8 → 15 px → ~147, force 0.6 → 11 px → ~117 (≈ v_full×force).
+# Trade-off: ~3-4° per release pixel instead of ~1°, so only partial-force shots pay it.
+SHORT_PULL_AT_FULL_FORCE_PX = 19.0
 
 
 def mode_b_scaled_mag(sling_height: float, force: float) -> float:
@@ -2529,6 +2553,8 @@ def mode_b_scaled_mag(sling_height: float, force: float) -> float:
     v_portion = pddl_force_to_v_portion(force)
     base_mag = float(sling_height) * 5.0 * v_portion
     force_clamped = max(FORCE_MIN, min(FORCE_MAX, float(force)))
+    if force_clamped < FORCE_MAX - 1e-6:
+        return SHORT_PULL_AT_FULL_FORCE_PX * force_clamped
     return max(
         base_mag * MODE_B_MAG_MULTIPLIER,
         MODE_B_MIN_MAG_AT_FULL_FORCE * force_clamped,
@@ -2623,7 +2649,7 @@ def pddl_shot_to_release_point(
     print(
         f"[MODE B DIAG] sling.height={sling_h:.1f}px  v_portion={v_portion:.3f}  "
         f"base_mag={base_mag:.1f}px  scaled_mag={scaled_mag:.1f}px "
-        f"(x{MODE_B_MAG_MULTIPLIER}, floor={MODE_B_MIN_MAG_AT_FULL_FORCE * force_clamped:.1f})  "
+        f"(x{MODE_B_MAG_MULTIPLIER}, floor={MODE_B_MIN_MAG_AT_FULL_FORCE * force_clamped:.1f}{', SHORT PULL' if force_clamped < FORCE_MAX - 1e-6 else ''})  "
         f"angular_res={px_per_deg:.2f} px/° (~{mode_b_angular_resolution_deg(sling_h, force):.2f}°/px)"
     )
     return pddl_release_point_with_mag(sling, corrected_launch_rad, scaled_mag)
@@ -2692,7 +2718,8 @@ def generate_pddl(problem_data: dict, init_angle, angel_rate, world_model: World
                   min_angle: float = -4, max_angle: float = 85,
                   force_min: float = FORCE_MIN, force_max: float = FORCE_MAX,
                   indirect_roll_block_key: Optional[str] = None,
-                  goal_pig_data: Optional[dict] = None):
+                  goal_pig_data: Optional[dict] = None,
+                  force_rate: float = FORCE_RATE):
     objects = list()
     goals = list()
     # Start at max_angle so increasing_angle can run (requires angle <= max_angle)
@@ -2712,13 +2739,14 @@ def generate_pddl(problem_data: dict, init_angle, angel_rate, world_model: World
         f"(= (active_bird) 0)",
         f"(= (ground_y_damper) 0.1)",
         f"(= (ground_x_damper) 0.5)",
-        # Force search fluents — v_bird_multiplier sweeps force_max→force_min at FORCE_RATE.
-        # Starting at max means planner prefers full-force shots and only falls back to partial.
+        # Force search fluents — v_bird_multiplier sweeps force_max→force_min at force_rate
+        # per time unit. Starting at max means planner prefers full-force shots.
         f"(= (v_bird_multiplier) {force_max})",
-        # Pinned force (min == max): rate 0, else decreasing_force still fires once at
-        # the inclusive bound and drops v_bird_multiplier below force_min.
-        f"(= (force_rate) {0 if force_min >= force_max else FORCE_RATE})",
-        f"(= (min_force) {force_min})",
+        # Pinned force (min == max): rate 0. Otherwise (min_force) sits half a planning
+        # step above force_min: decreasing_force's guard is inclusive, so at exactly
+        # force_min it would fire once more and drop v_bird_multiplier below the range.
+        f"(= (force_rate) {0 if force_min >= force_max else force_rate})",
+        f"(= (min_force) {force_min if force_min >= force_max else round(force_min + FORCE_RATE / 2, 6)})",
         f"(= (max_force) {force_max})",
         # T1.2: ENHSP requires every numeric fluent it evaluates to have a
         # defined initial value. Missing inits caused inconsistent heuristic
@@ -2829,7 +2857,8 @@ def write_problem_file(path: str, problem_data: dict, init_angle: float, angel_r
                        force_min: float = FORCE_MIN, force_max: float = FORCE_MAX,
                        indirect_roll_block_key: Optional[str] = None,
                        plan_cost_bound: Optional[float] = None,
-                       goal_pig_data: Optional[dict] = None):
+                       goal_pig_data: Optional[dict] = None,
+                       force_rate: float = FORCE_RATE):
     extend_platforms_in_problem_data(problem_data)
     apply_enhsp_platform_geometry(problem_data)
     objects, initial_state, goals = generate_pddl(
@@ -2837,6 +2866,7 @@ def write_problem_file(path: str, problem_data: dict, init_angle: float, angel_r
         force_min=force_min, force_max=force_max,
         indirect_roll_block_key=indirect_roll_block_key,
         goal_pig_data=goal_pig_data,
+        force_rate=force_rate,
     )
     metric = (
         "\n    (:metric minimize (total-time))"
@@ -2880,18 +2910,10 @@ def _inject_platform_slide_sentinel(
     else:
         pddl_lr = (kb or {}).get("lr_models_pddl") or {}
         vx_entry = pddl_lr.get("v_x") or {}
-        vx_kind = str(vx_entry.get("_vx_model_kind") or "")
         ratio_n = int(vx_entry.get("_vx_ratio_n") or 0)
-        from agents.pddl.pddl_files.events.learn_events import PLATFORM_VX_RATIO_MIN_SAMPLES
-
         partial_lr = None
         vx_r2 = vx_entry.get("r2")
-        # Only use ratio model if R² is non-negative (negative means worse than mean)
-        if (
-            vx_kind.startswith("ratio")
-            and ratio_n >= PLATFORM_VX_RATIO_MIN_SAMPLES
-            and (vx_r2 is None or vx_r2 >= 0.0)
-        ):
+        if _platform_vx_ratio_usable(vx_entry):
             partial_lr = {"v_x": vx_entry}
             _collision_inject_log(
                 f"Platform slide linear gate failed (n={n_samples}) — "
@@ -3215,6 +3237,8 @@ def parse_action(line, init_angle, angel_rate, force_min=FORCE_MIN, force_rate=F
     n = float(line.split(':')[0])
     if 'set_force' in line:
         force = FORCE_MAX - n * force_rate
+        # Snap to the executable FORCE_RATE grid (iter_force_grid).
+        force = FORCE_MAX - round((FORCE_MAX - force) / FORCE_RATE) * FORCE_RATE
         force = max(force_min, min(FORCE_MAX, force))
         return 'set_force', round(force, 4)
     return 'shoot', init_angle - n * angel_rate

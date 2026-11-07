@@ -149,7 +149,9 @@
             (bird_sliding ?b ?pl)
             (> (vx_bird ?b) 0)
             (<= (- (x_bird ?b) (* (bird_radius ?b) 0.35)) (+ (x_platform ?pl) (/ (platform_width ?pl) 2)))
-            (>= (+ (x_bird ?b) (* (bird_radius ?b) 0.35)) (- (x_platform ?pl) (/ (platform_width ?pl) 2)))
+            ; left guard matches collision_platform's 2r landing margin, so a bird that
+            ; lands on the left corner moving right slides on instead of freezing
+            (>= (+ (x_bird ?b) (* (bird_radius ?b) 2.0)) (- (x_platform ?pl) (/ (platform_width ?pl) 2)))
         )
         :effect (and
             (assign (y_bird ?b) (+ (+ (platform_line_c ?pl) (* (platform_slope ?pl) (x_bird ?b))) (* (bird_radius ?b) 0.35)))
@@ -214,6 +216,8 @@
         )
     )
 
+    ; Kill radius r_bird + r_pig (touching). The fit on 754 t04 shots
+    ; (scripts/fit_contact_geometry.py) suggested +3.5; the old -4.0 needed overlap.
     (:event collision_pig_kill
         :parameters (?b - bird ?p - pig)
         :precondition (and
@@ -226,14 +230,14 @@
                             (bird_radius ?b)
                             (pig_radius ?p)
                         )
-                        4.0
+                        0
                     )
                     (-
                         (+
                             (bird_radius ?b)
                             (pig_radius ?p)
                         )
-                        4.0
+                        0
                     )
                 )
                 (+
@@ -442,23 +446,70 @@
             (not (platform_slide_active ?b))
             (> (v_bird ?b) 0)
 
-            ; x-checks keep the 1.1× margin (grazing the side of a platform is
-            ; legitimately hard in the game). y-checks use the true bird radius
-            ; so overhung-pig layouts (pig sitting on a platform with a roof
-            ; platform above) have a real navigable slot — the previous 1.1× y
-            ; margin made template-4 single_force levels systematically report
-            ; "Problem unsolvable" in ENHSP (see _unsolvable_snapshots).
-            (<= (- (x_bird ?b)  (* (bird_radius ?b) 1.1)) (+ (x_platform ?pl) (/ (platform_width ?pl) 2 ) ) )
-            (>= (+ (x_bird ?b)  (* (bird_radius ?b) 1.1)) (- (x_platform ?pl) (/ (platform_width ?pl) 2 ) ) )
+            ; Fitted contact rules (scripts/fit_contact_geometry.py, 754 t04 shots): edges reach
+            ; 2r (~8px) past the vision edge, and a landing needs the bird descending through
+            ; the window (line + 0.35r, line + 2r] with its centre over the platform. Anything
+            ; else near the platform is a face hit (collision_platform_face).
+            (< (vy_bird ?b) 0)
+            (<= (x_bird ?b) (+ (x_platform ?pl) (/ (platform_width ?pl) 2 ) ) )
+            (>= (x_bird ?b) (- (x_platform ?pl) (/ (platform_width ?pl) 2 ) ) )
             ; y-checks are against the top-edge line at the bird's x (equals the
             ; flat top for non-sloped platforms).
             (>= (+ (y_bird ?b)  (bird_radius ?b)) (- (+ (platform_line_c ?pl) (* (platform_slope ?pl) (x_bird ?b))) (platform_height ?pl)))
-            (<= (- (y_bird ?b)  (bird_radius ?b)) (+ (platform_line_c ?pl) (* (platform_slope ?pl) (x_bird ?b))))
+            (<= (- (y_bird ?b)  (* (bird_radius ?b) 2.0)) (+ (platform_line_c ?pl) (* (platform_slope ?pl) (x_bird ?b))))
             ; First contact only — approach from above the stand line.
             (> (y_bird ?b) (+ (+ (platform_line_c ?pl) (* (platform_slope ?pl) (x_bird ?b))) (* (bird_radius ?b) 0.35)))
         )
         :effect (and
             {SE-collision-platform-effect}
+        )
+    )
+
+    ; Side / underside platform hits. collision_platform only models landing from
+    ; above, so a bird arriving below the stand line used to pass straight through a
+    ; platform (t04: plans threading the roof corner or entering the pig platform's
+    ; side; in-game the bird stops on that face, run_20261104_111838 L1/L2).
+    ; Face reach is 2r (~8px): in-game contacts happen with the bird centre 7-10px
+    ; from the vision edge (L1 x=374-379 vs 384, L2 210 vs 219, L7 223 vs 232).
+    ; A face hit ends the shot (same as a block bounce-off). One event covers the left
+    ; face, right face and underside; each branch of the `or` requires the bird to move
+    ; into that face, so a bird sliding off an edge does not trigger the far face.
+    (:event collision_platform_face
+        :parameters (?b - bird ?pl - platform)
+        :precondition (and
+            (= (active_bird) (bird_id ?b))
+            (bird_released ?b)
+            (not (platform_slide_active ?b))
+            (> (v_bird ?b) 0)
+            (< (bounce_count ?b) 3)
+            ; contact box: faces reach 2r past the vision edges; bottoms are soft (centre
+            ; must be 4px above the vision bottom); corners need 2r clearance above the top
+            (>= (+ (x_bird ?b) (* (bird_radius ?b) 2.0)) (- (x_platform ?pl) (/ (platform_width ?pl) 2)))
+            (<= (- (x_bird ?b) (* (bird_radius ?b) 2.0)) (+ (x_platform ?pl) (/ (platform_width ?pl) 2)))
+            (> (y_bird ?b) (+ (- (+ (platform_line_c ?pl) (* (platform_slope ?pl) (x_bird ?b))) (platform_height ?pl)) 4))
+            (< (y_bird ?b) (+ (+ (platform_line_c ?pl) (* (platform_slope ?pl) (x_bird ?b))) (* (bird_radius ?b) 2.0)))
+            (or
+                ; left face: left of the platform, moving right, and not descending
+                ; through the landing window (that is collision_platform)
+                (and
+                    (< (x_bird ?b) (- (x_platform ?pl) (/ (platform_width ?pl) 2)))
+                    (> (vx_bird ?b) 0)
+                    (or (>= (vy_bird ?b) 0)
+                        (<= (y_bird ?b) (+ (+ (platform_line_c ?pl) (* (platform_slope ?pl) (x_bird ?b))) (* (bird_radius ?b) 0.35)))))
+                ; right face: mirror of the left face
+                (and
+                    (> (x_bird ?b) (+ (x_platform ?pl) (/ (platform_width ?pl) 2)))
+                    (< (vx_bird ?b) 0)
+                    (or (>= (vy_bird ?b) 0)
+                        (<= (y_bird ?b) (+ (+ (platform_line_c ?pl) (* (platform_slope ?pl) (x_bird ?b))) (* (bird_radius ?b) 0.35)))))
+                ; underside: below the top line and rising (can scrape the bottom edge,
+                ; e.g. the roof over a pig)
+                (and
+                    (< (y_bird ?b) (+ (platform_line_c ?pl) (* (platform_slope ?pl) (x_bird ?b))))
+                    (> (vy_bird ?b) 0)))
+        )
+        :effect (and
+            (assign (bounce_count ?b) 3)
         )
     )
 
@@ -508,7 +559,12 @@
                     (not (platform_has_next ?pl))
                     (> (- (x_bird ?b) (* (bird_radius ?b) 0.35)) (+ (x_platform ?pl) (/ (platform_width ?pl) 2)))
                 )
-                (< (+ (x_bird ?b) (* (bird_radius ?b) 0.35)) (- (x_platform ?pl) (/ (platform_width ?pl) 2)))
+                ; off the left edge only when moving left: a bird landing on the left
+                ; corner while moving right keeps sliding onto the platform
+                (and
+                    (< (vx_bird ?b) 0)
+                    (< (+ (x_bird ?b) (* (bird_radius ?b) 0.35)) (- (x_platform ?pl) (/ (platform_width ?pl) 2)))
+                )
             )
         )
         :effect (and
