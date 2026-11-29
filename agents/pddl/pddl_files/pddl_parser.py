@@ -4,6 +4,7 @@ from typing import Optional
 import math
 import numpy as np
 import os
+import re
 
 from agents.pddl.pddl_files.world_model.params import Params
 from agents.pddl.pddl_files.world_model.world_model import WorldModel
@@ -25,6 +26,60 @@ FORCE_V_SCALE = MAG_MULT / 5.0   # = 0.1; converts force fraction to find_releas
 # (matches ``collision_pig_kill`` in base_domain.pddl). Same rule for mid-air
 # and platform-contact steps — no separate coincident full-radius path.
 PIG_HIT_EPSILON = 2.0
+
+# block_fall_start safety margin: the block centre must pass the platform edge by
+# this fraction of the block's width, not just reach it. falling_t02
+# (run_20261125_095111): ENHSP plans pushed the 15 px stone 7.98 px against a
+# 7.5 px edge distance; in the game it slid ~6 px and stuck, while pushes of
+# 12-14 px fell. 0.25 × 15 px → 11.25 px needed. Must stay < 0.5 or
+# block_platform_roll_end (left edge past the edge) fires first and nothing falls.
+BLOCK_FALL_EDGE_MARGIN_FRAC = 0.25
+
+# block_shatter_wedged: a block pushed hard while wedged under a low platform breaks.
+# Observed (log/gt_tracks, falling_t02, 401 bird→slot-stone contacts): the game
+# removes the stone ~0.5 s after the hit (median 32 frames), at the ledge edge, while
+# it is still sliding — the bird does no damage to stone in Science Birds
+# (9 u/s · 0.091 · 11.22 < defense 15); damage accrues from the heavy stone's own
+# fresh contacts against roof/ledge (relSpeed·mass·11.22·0.5 − 15 each).
+# Risk by bird horizontal speed at contact (GT tracks are 50 fps; PDDL px/s):
+# < 117 px/s → 12/112 destroyed, 13 wins; ≥ 125 px/s → 92/239 destroyed, 1 win.
+# Whether a fast hit breaks it is consistent per level but not explained by geometry
+# (all t02 levels are the same layout translated), so the model is conservative: any
+# wedged block (vision headroom ≤ 7 px; t02 slot stones measure 5-7) shatters when
+# hit at ≥ BLOCK_SHATTER_BIRD_VX. The domain has no drag, so its contact vx is a bit
+# above the game's — errs toward avoiding fast hits.
+BLOCK_SHATTER_MAX_CLEARANCE_PX = 7.0
+BLOCK_SHATTER_BIRD_VX = 125.0   # PDDL px/s, bird horizontal speed at contact
+# block_roof_clearance written for blocks with no platform above them.
+BLOCK_ROOF_CLEARANCE_NONE = 999.0
+
+
+def block_roof_clearance(block: dict, platforms: list) -> float:
+    """Gap (px) between a block's top and the lowest platform bottom above it.
+
+    PDDL frame (y up). Only platforms overlapping the block's x-span and whose
+    bottom is at or above the block's centre count. ``BLOCK_ROOF_CLEARANCE_NONE``
+    when nothing is above. May be negative when vision boxes overlap.
+    """
+    try:
+        bx = float(block["x_block"]); by = float(block["y_block"])
+        hw = float(block.get("block_width", 0.0)) / 2.0
+        top = by + float(block.get("block_height", 0.0)) / 2.0
+    except (KeyError, TypeError, ValueError):
+        return BLOCK_ROOF_CLEARANCE_NONE
+    best = BLOCK_ROOF_CLEARANCE_NONE
+    for pl in platforms:
+        try:
+            px = float(pl["x_platform"]); pw = float(pl["platform_width"]) / 2.0
+            bottom = float(pl["y_platform"]) - float(pl["platform_height"]) / 2.0
+        except (KeyError, TypeError, ValueError):
+            continue
+        if px + pw <= bx - hw or px - pw >= bx + hw:
+            continue  # no x overlap
+        if bottom < by:
+            continue  # platform is the support / beside, not a roof
+        best = min(best, bottom - top)
+    return round(best, 2)
 
 
 def _pig_center_distance(sx: float, sy: float, px: float, py: float) -> float:
@@ -170,6 +225,11 @@ PLATFORM_COLLISION_EPSILON = 6.0
 PLATFORM_SIM_AABB_MARGIN_PX = 2.0
 # Treat platform as a ramp when |top-edge angle| exceeds this (degrees, PDDL y-up).
 PLATFORM_SLOPE_ANGLE_THRESHOLD_DEG = 2.0
+# Steeper than this the plank is a wall, not a ramp: keep its axis-aligned
+# vision box (flat top, full height) so collision_platform_face blocks the bird.
+# As a ramp a vertical plank became width=1, slope=25 — a line ENHSP could fly
+# through or slide on (single_force t06 pig cup, run_20261115_092654 L1/L2).
+PLATFORM_WALL_ANGLE_THRESHOLD_DEG = 60.0
 # Thin segment-aligned box for ENHSP (avoids fat vertex AABB blocking arcs over ramps).
 PLATFORM_PLANNER_SLOPE_THICKNESS_PX = 8.0
 # Max gaps between one platform's right end and the next platform's top for a
@@ -183,6 +243,12 @@ PLATFORM_FRICTION_DEFAULT = 10.0
 # Block rolling vx / bird vx at contact, used until kb["_block_push"] has samples
 # (median of the 15 [BLOCK IMPULSE LEARN] samples from run_20261010_223027).
 BLOCK_PUSH_RATIO_DEFAULT = 0.18
+# Push samples below this are contacts without a roll (pre-filter KBs/checkpoints):
+# ignored. The learned median is also never injected below BLOCK_PUSH_RATIO_FLOOR —
+# real side hits measure 0.12-0.18, and a too-weak push makes ENHSP report
+# "unsolvable" on any level whose kill needs a roll (run_20261121_233607).
+BLOCK_PUSH_RATIO_MIN_SAMPLE = 0.03
+BLOCK_PUSH_RATIO_FLOOR = 0.10
 PLAYFIELD_Y_FLIP = 640.0
 # Bird-radius multiplier for platform-collision detection in the forward sim.
 # Was 1.1 (10% safety inflation), but that caused "coincident-contact" false
@@ -199,8 +265,11 @@ PLATFORM_MARGIN_MULT = 1.0
 ANGLE_EXECUTION_SLACK_DEG = 4.0
 # Tighter slack when constraining ENHSP dial search to slingshot-executable angles.
 PLANNER_FLIGHT_SLACK_DEG = 2.0
-# Extra inflation on block AABBs so ENHSP / forward sim clear rotated obstacles conservatively.
-BLOCK_PLANNING_MARGIN_PX = 3.0
+# Extra inflation on block AABBs (px per side). Was 3.0, but ENHSP aimed for the pad:
+# planned bird→block contacts touched only the margin, i.e. real misses
+# (falling t01 run_20261121_233607: ball 20x19 vs real 14x13, top-graze plans lost;
+# falling t02 run_20261122_091121: 0 of 26 planned pushes touched the real square).
+BLOCK_PLANNING_MARGIN_PX = 0.0
 # Sheltering blocks (stacked above/over the pig): use tight AABB so ENHSP can thread arcs.
 BLOCK_SHELTER_MARGIN_PX = 0.0
 BLOCK_SHELTER_X_PAD_PX = 8.0
@@ -667,23 +736,114 @@ def _m5_kb_ready(kb: dict, m5_min_samples: int = 0) -> bool:
     return True
 
 
-def _surface_physics_kind(kb: dict, m5_min_samples: int = 0):
+# Ground-contact sanity probes (PDDL frame; floor at PLAYFIELD_FLOOR_Y). The v_x gate in
+# _planning_surface_lr_models never looks at the y / v_y / x fits, so a learned effect
+# could send the bird *down* after touching the ground (run_20261121_131748:
+# vy := 1 − 0.63·vx → 534/547 ENHSP calls unsolvable). Every probe must pass.
+GROUND_SANITY_PROBE_X = (150.0, 350.0, 550.0)
+GROUND_SANITY_PROBE_VX = (40.0, 110.0, 180.0)
+GROUND_SANITY_PROBE_VY = (-160.0, -90.0, -30.0)
+GROUND_SANITY_MAX_DOWN_VY = 15.0     # post v_y may not point down faster than this
+GROUND_SANITY_MAX_DX = 40.0          # contact may not teleport the bird along x
+GROUND_SANITY_Y_BAND = (-5.0, 60.0)  # post y relative to the floor
+GROUND_SANITY_SPEED_GAIN = 1.25      # post speed ≤ gain·pre speed + 20
+
+
+def _ground_post_state_problem(pre: tuple, post: dict) -> Optional[str]:
+    """Return why a predicted post-ground state is unphysical, or None if it is fine."""
+    x, y, vx, vy = pre
+    try:
+        px, py = float(post["x"]), float(post["y"])
+        pvx, pvy = float(post["v_x"]), float(post["v_y"])
+    except (KeyError, TypeError, ValueError):
+        return "missing output"
+    if not all(math.isfinite(v) for v in (px, py, pvx, pvy)):
+        return "non-finite output"
+    if pvy < -GROUND_SANITY_MAX_DOWN_VY:
+        return f"vy {pvy:.0f} points into the ground"
+    if abs(px - x) > GROUND_SANITY_MAX_DX:
+        return f"x jumps {px - x:+.0f}"
+    lo, hi = GROUND_SANITY_Y_BAND
+    if not (PLAYFIELD_FLOOR_Y + lo <= py <= PLAYFIELD_FLOOR_Y + hi):
+        return f"y {py:.0f} off the floor"
+    if pvx < -5.0 or pvx > vx * GROUND_SANITY_SPEED_GAIN + 10.0:
+        return f"vx {vx:.0f}->{pvx:.0f}"
+    if math.hypot(pvx, pvy) > math.hypot(vx, vy) * GROUND_SANITY_SPEED_GAIN + 20.0:
+        return "gains speed"
+    return None
+
+
+def _ground_effect_sanity(predict) -> Optional[str]:
+    """Probe ``predict(x, y_pddl, vx, vy) -> post dict``; return first failure or None."""
+    y = PLAYFIELD_FLOOR_Y - 1.0
+    for x in GROUND_SANITY_PROBE_X:
+        for vx in GROUND_SANITY_PROBE_VX:
+            for vy in GROUND_SANITY_PROBE_VY:
+                try:
+                    post = predict(x, y, vx, vy)
+                except Exception as exc:  # noqa: BLE001 — any model failure = unusable
+                    return f"predict failed ({type(exc).__name__})"
+                if post is None:
+                    return "predict returned nothing"
+                why = _ground_post_state_problem((x, y, vx, vy), post)
+                if why:
+                    return f"{why} at x={x:.0f} vx={vx:.0f} vy={vy:.0f}"
+    return None
+
+
+def _lr_raw_predict(lr_models: dict):
+    """Unclamped LR prediction (what ENHSP sees after injection)."""
+    def predict(x, y_pddl, vx, vy):
+        pre = {"x": x, "y": _pddl_y_to_learning(y_pddl), "v_x": vx, "v_y": vy}
+        return _rolling_lr_predict_safe(lr_models, pre)
+    return predict
+
+
+def _m5_raw_predict(kb: dict):
+    """Unclamped M5 prediction (same trees whose leaves ENHSP gets)."""
+    variables = (kb or {}).get("variables") or {}
+
+    def predict(x, y_pddl, vx, vy):
+        X = make_feature_vector([{
+            "x": x, "y": _pddl_y_to_learning(y_pddl), "v_x": vx, "v_y": vy,
+        }])
+        out = {}
+        for var in _COLLISION_VAR_ORDER:
+            m5 = (variables.get(var) or {}).get("model_comparison", {}).get("m5_model")
+            val = float(m5.predict(X)[0])
+            out[var] = _learning_y_to_pddl(val) if var == "y" else val
+        return out
+    return predict
+
+
+def _surface_physics_kind(kb: dict, m5_min_samples: int = 0, ground_sanity: bool = False):
     """
     Aligned LR → M5 → placeholder priority for inject and forward sim.
     Returns (kind, meta) where kind is 'lr', 'm5', or 'placeholder'.
+
+    ground_sanity: reject LR / M5 effects that are unphysical for a ground contact
+    (bird driven into the floor, teleported, or gaining speed). Rejections are listed
+    in meta['rejected'].
     """
     n_samples = len((kb or {}).get("states") or [])
+    rejected = []
     lr_models, lr_tag = _planning_surface_lr_models(kb, n_samples)
     if lr_models is not None and _build_rolling_lr_effect(lr_models) is not None:
-        return "lr", {
-            "lr_models": lr_models,
-            "lr_tag": lr_tag,
-            "n_samples": n_samples,
-            "vx_r2": _rolling_lr_vx_r2(lr_models),
-        }
+        why = _ground_effect_sanity(_lr_raw_predict(lr_models)) if ground_sanity else None
+        if why is None:
+            return "lr", {
+                "lr_models": lr_models,
+                "lr_tag": lr_tag,
+                "n_samples": n_samples,
+                "vx_r2": _rolling_lr_vx_r2(lr_models),
+            }
+        rejected.append(f"LR: {why}")
     if _m5_kb_ready(kb, m5_min_samples=m5_min_samples):
-        return "m5", {"n_samples": n_samples}
-    return "placeholder", {"n_samples": n_samples}
+        why = _ground_effect_sanity(_m5_raw_predict(kb)) if ground_sanity else None
+        if why is None:
+            return "m5", {"n_samples": n_samples, "rejected": rejected}
+        rejected.append(f"M5: {why}")
+    return "placeholder", {"n_samples": n_samples, "rejected": rejected}
 
 
 def _build_rolling_lr_effect(lr_models: dict) -> Optional[str]:
@@ -873,12 +1033,15 @@ def predict_surface_collision_post_state(
     vx: float,
     vy: float,
     m5_min_samples: int = PDDL_PLATFORM_M5_MIN_SAMPLES,
+    ground_sanity: bool = False,
 ):
     """
     Predict post-contact state using the same LR → M5 priority as ENHSP inject.
     Inputs/outputs use PDDL coordinates for y and vy.
     """
-    kind, meta = _surface_physics_kind(kb, m5_min_samples=m5_min_samples)
+    kind, meta = _surface_physics_kind(
+        kb, m5_min_samples=m5_min_samples, ground_sanity=ground_sanity,
+    )
     if kind == "lr":
         lr_pred = _predict_rolling_lr_post_state_from_models(
             meta["lr_models"], x, y_pddl, vx, vy,
@@ -1011,9 +1174,11 @@ def _platform_top_segment_from_vertices(vertices_screen) -> Optional[dict]:
         x0, y0, x1, y1 = x1, y1, x0, y0
 
     angle_deg = math.degrees(math.atan2(y1 - y0, x1 - x0))
-    sloped = abs(angle_deg) > PLATFORM_SLOPE_ANGLE_THRESHOLD_DEG
+    wall = abs(angle_deg) >= PLATFORM_WALL_ANGLE_THRESHOLD_DEG
+    sloped = abs(angle_deg) > PLATFORM_SLOPE_ANGLE_THRESHOLD_DEG and not wall
     return {
         "_platform_sloped": sloped,
+        "_platform_wall": wall,
         "_platform_surface_x0": x0,
         "_platform_surface_y0": y0,
         "_platform_surface_x1": x1,
@@ -1117,6 +1282,8 @@ def _internal_plat_from_problem(val: dict) -> dict:
         "w": float(val["platform_width"]),
         "h": float(val["platform_height"]),
     }
+    if val.get("_platform_wall"):
+        plat["wall"] = True
     if val.get("_platform_sloped"):
         plat["sloped"] = True
         plat["sx0"] = float(val["_platform_surface_x0"])
@@ -1174,7 +1341,7 @@ def block_bbox_from_game_object(block, margin_px: float = BLOCK_PLANNING_MARGIN_
 
     Uses polygon vertices when available. When the block is rotated but only MBR
     width/height are known, expands to the true rotated AABB. Adds margin_px on
-    each side so trajectories with small execution error still register block contact.
+    each side (0 by default — see BLOCK_PLANNING_MARGIN_PX).
     """
     angle = float(getattr(block, "angle", 0) or 0)
     margin = max(0.0, float(margin_px))
@@ -1203,7 +1370,9 @@ def block_bbox_from_game_object(block, margin_px: float = BLOCK_PLANNING_MARGIN_
         "y_block": 640.0 - center_y_screen,
         "block_width": width,
         "block_height": height,
+        "_bbox_margin": margin,
     }
+
 
 
 def platform_bbox_from_game_object(platform) -> dict:
@@ -1617,9 +1786,10 @@ def apply_block_shelter_adjustments(problem_data: dict, debug: bool = False) -> 
     if not sheltering:
         return problem_data
 
-    shrink = 2.0 * max(0.0, BLOCK_PLANNING_MARGIN_PX - BLOCK_SHELTER_MARGIN_PX)
     for key in sheltering:
         block = dict(problem_data[key])
+        applied = float(block.get("_bbox_margin", BLOCK_PLANNING_MARGIN_PX))
+        shrink = 2.0 * max(0.0, applied - BLOCK_SHELTER_MARGIN_PX)
         block["block_width"] = max(4.0, float(block["block_width"]) - shrink)
         block["block_height"] = max(4.0, float(block["block_height"]) - shrink)
         block["block_life"] = max(
@@ -1929,7 +2099,7 @@ def _apply_ground_contact(collision_kb: dict, x: float, y: float,
     Returns (new_x, new_y, new_vx, new_vy, roll_continued, hard_stop).
     """
     predicted = predict_surface_collision_post_state(
-        collision_kb or {}, x, y, vx, vy, m5_min_samples=0,
+        collision_kb or {}, x, y, vx, vy, m5_min_samples=0, ground_sanity=True,
     )
     if predicted is None:
         predicted = _default_ground_roll_post_state(x, y, vx, vy, br)
@@ -1980,6 +2150,14 @@ def _apply_platform_contact(platform_kb: dict, plat: dict, x: float, y: float,
     """
     Apply platform contact response. Returns (new_x, new_y, new_vx, new_vy, slide_continued, hard_stop).
     """
+    # Wall side hit (centre below the wall top): stop, like the domain's
+    # collision_platform_face. Only a landing on the wall top falls through.
+    if plat.get("wall"):
+        _, _, _, top = _platform_bounds(plat)
+        if y < top:
+            if debug:
+                print(f"[SIM DEBUG]   Wall face hit at ({x:.1f}, {y:.1f}) below top {top:.1f} — hard stop")
+            return x, y, vx, vy, False, True
     # Check for bounce condition - steep entry angle causes backward bounce, not slide
     if _predict_platform_bounce(vx, vy):
         # Simulate bounce based on observed game data:
@@ -2546,6 +2724,28 @@ MODE_B_MIN_MAG_AT_FULL_FORCE = 90.0
 # 16 px → |v|≈150-165, force 0.8 → 15 px → ~147, force 0.6 → 11 px → ~117 (≈ v_full×force).
 # Trade-off: ~3-4° per release pixel instead of ~1°, so only partial-force shots pay it.
 SHORT_PULL_AT_FULL_FORCE_PX = 19.0
+# Forces below this fire the short pull (pa-twang-partial in the domain).
+PARTIAL_FORCE_THRESHOLD = 0.95
+# |v| vs short-pull length (px): run_20261115_102819 + _141211, 203 partial shots,
+# |v| = 9.80·pull + 3.77 (resid sd 0.57). Saturates at v_bird for pulls ≳ 18 px.
+PULL_SPEED_K_PRIOR = 9.80
+PULL_SPEED_C_PRIOR = 3.77
+
+
+def partial_launch_speed_affine(k_pull: float = PULL_SPEED_K_PRIOR,
+                                c_pull: float = PULL_SPEED_C_PRIOR):
+    """(K, C) with partial-force |v| = K·force + C, from the pull-length speed model."""
+    return float(k_pull) * SHORT_PULL_AT_FULL_FORCE_PX, float(c_pull)
+
+
+def partial_launch_speed(force: float, v_full: float,
+                         k_pull: float = PULL_SPEED_K_PRIOR,
+                         c_pull: float = PULL_SPEED_C_PRIOR) -> float:
+    """Launch |v| the domain assigns for ``force`` (saturated v_full at full force)."""
+    if float(force) >= PARTIAL_FORCE_THRESHOLD:
+        return float(v_full)
+    k, c = partial_launch_speed_affine(k_pull, c_pull)
+    return float(min(k * float(force) + c, float(v_full)))
 
 
 def mode_b_scaled_mag(sling_height: float, force: float) -> float:
@@ -2760,14 +2960,24 @@ def generate_pddl(problem_data: dict, init_angle, angel_rate, world_model: World
     # pa-twang fires; ENHSP's numeric heuristic then treats them as unknown and
     # prunes the flying branch. Initialising to 0 is consistent with a bird at
     # rest on the sling.
+    _platforms_for_clearance = [v for k, v in problem_data.items() if k.startswith("platform_")]
     for object_name in problem_data:
         if object_name.startswith('bird_'):
             initial_state.append(f"(= (vx_bird {object_name}) 0)")
             initial_state.append(f"(= (vy_bird {object_name}) 0)")
+            initial_state.append(f"(= (slide_entry_vx {object_name}) 0)")
         if object_name.startswith('block_'):
             initial_state.append(f"(= (v_block {object_name}) 0)")
             initial_state.append(f"(= (vx_block {object_name}) 0)")
             initial_state.append(f"(= (vy_block {object_name}) 0)")
+            clearance = block_roof_clearance(problem_data[object_name], _platforms_for_clearance)
+            initial_state.append(f"(= (block_roof_clearance {object_name}) {clearance})")
+            if clearance <= BLOCK_SHATTER_MAX_CLEARANCE_PX:
+                print(
+                    f"[PDDL] {object_name} wedged under a platform (headroom "
+                    f"{clearance:.1f}px ≤ {BLOCK_SHATTER_MAX_CLEARANCE_PX:.0f}) — "
+                    f"shatters if hit at bird vx ≥ {BLOCK_SHATTER_BIRD_VX:.0f} px/s"
+                )
     pig_key = next((k for k in problem_data if k.startswith("pig_")), None)
     roll_key = indirect_roll_block_key
     if roll_key and roll_key not in problem_data:
@@ -2958,8 +3168,12 @@ def _inject_surface_sentinel(
             content, sentinel, kb, planning_optimistic_slide=planning_optimistic_slide,
         )
 
-    kind, meta = _surface_physics_kind(kb, m5_min_samples=m5_min_samples)
+    kind, meta = _surface_physics_kind(
+        kb, m5_min_samples=m5_min_samples, ground_sanity=(m5_bounce_mode == "ground"),
+    )
     n_samples = meta.get("n_samples", 0)
+    for why in meta.get("rejected") or []:
+        _collision_inject_log(f"Rejected unphysical {m5_bounce_mode} effect — {why}")
 
     if kind == "lr":
         body = _build_rolling_lr_effect(meta["lr_models"])
@@ -3020,11 +3234,54 @@ def platform_friction_from_kb(kb: Optional[dict]) -> tuple:
 
 
 def block_push_ratio_from_kb(kb: Optional[dict]) -> tuple:
-    """(block vx / bird vx at contact, sample count); median of learned push samples."""
-    samples = ((kb or {}).get("_block_push") or {}).get("samples") or []
+    """(block launch vx / bird vx at contact, sample count); median of learned push samples.
+
+    kb['_block_roll'] holds whole-track fits (contact → rest). The legacy
+    kb['_block_push'] (0.2 s window after contact, underestimates) is used only
+    when no whole-track samples exist yet (old checkpoints).
+    """
+    samples = ((kb or {}).get("_block_roll") or {}).get("push_samples") or []
+    if not samples:
+        samples = ((kb or {}).get("_block_push") or {}).get("samples") or []
+    samples = [float(s) for s in samples if float(s) >= BLOCK_PUSH_RATIO_MIN_SAMPLE]
     if not samples:
         return BLOCK_PUSH_RATIO_DEFAULT, 0
-    return float(np.median(samples)), len(samples)
+    return max(BLOCK_PUSH_RATIO_FLOOR, float(np.median(samples))), len(samples)
+
+
+# Pushed-block roll deceleration prior (px/s²): median of 161 [BLOCK PUSH LEARN]
+# samples over six falling_t02 runs (2026-11-22 … 11-25); p25 23, p75 69. Weighted as
+# this many pseudo-samples, so one outlier moves the estimate only ~1/4 of the way.
+BLOCK_ROLL_FRICTION_PRIOR = 41.0
+BLOCK_ROLL_FRICTION_PRIOR_WEIGHT = 3
+# From this many own samples on, use their plain median (robust to one outlier) and drop
+# the prior. The prior is falling_t02's; on rolling t05 (run_20261128_130158) real decels
+# were 10-12 px/s² but the blend kept the domain at 23-33 for the whole run, and the
+# platform → block → pig chain was unsolvable on 652/653 ENHSP calls.
+BLOCK_ROLL_FRICTION_SELF_N = 3
+
+
+def block_roll_friction_from_kb(kb: Optional[dict]) -> tuple:
+    """(pushed-block roll deceleration px/s², sample count, source).
+
+    Median of the block's own fitted decelerations (shrunk toward the prior while there
+    are fewer than BLOCK_ROLL_FRICTION_SELF_N); until there are any, falls back to the
+    bird's platform slide friction (the previous behaviour).
+    """
+    samples = ((kb or {}).get("_block_roll") or {}).get("friction_samples") or []
+    if len(samples) >= BLOCK_ROLL_FRICTION_SELF_N:
+        return float(np.median(samples)), len(samples), "block median"
+    if samples:
+        # Shrink toward the cross-run prior: single samples are very noisy (1-600
+        # px/s², same shot on 00033 gave 13 in one run and 108 in the next; at 108
+        # ENHSP had no plan at all, it plans at ≤ ~80).
+        n = len(samples)
+        est = (n * float(np.median(samples)) + BLOCK_ROLL_FRICTION_PRIOR_WEIGHT * BLOCK_ROLL_FRICTION_PRIOR) / (
+            n + BLOCK_ROLL_FRICTION_PRIOR_WEIGHT
+        )
+        return float(est), n, "block+prior"
+    friction, n = platform_friction_from_kb(kb)
+    return friction, n, "bird slide fallback"
 
 
 def inject_domain_file(
@@ -3033,9 +3290,14 @@ def inject_domain_file(
     defer_ground_m5: bool = False,
     planning_pessimistic_platform: bool = False,
     planning_optimistic_slide: bool = False,
+    launch_speed_partial: Optional[tuple] = None,
+    block_fall_margin_frac: Optional[float] = None,
 ):
     """
     Inject learned collision models into the PDDL domain file.
+
+    ``launch_speed_partial`` = (K, C): partial-force launch |v| = K·force + C
+    (``pa-twang-partial``). Defaults to the pull-length prior.
 
     Ground: kb['collision'] → {SE-collision-ground-effect}
     Platform: kb['platform_collision'] → {SE-collision-platform-effect}
@@ -3055,6 +3317,15 @@ def inject_domain_file(
 
     # Floor in raw PDDL y (same frame as problem objects / forward sim).
     new_content = new_content.replace("{SE-ground-y}", f"{PLAYFIELD_FLOOR_Y:.1f}")
+
+    # Launch speed: full force → v_bird (saturated); partial → K·mult + C.
+    k_f, c_f = launch_speed_partial or partial_launch_speed_affine()
+    new_content = new_content.replace("{SE-full-force-min}", f"{PARTIAL_FORCE_THRESHOLD:.3f}")
+    new_content = new_content.replace(
+        "{SE-launch-speed-partial}",
+        f"(+ (* {k_f:.4f} (v_bird_multiplier)) {c_f:.4f})",
+    )
+    inject_labels["launch_partial"] = f"{k_f:.1f}*f{c_f:+.1f}"
 
     ground_sentinel = "{SE-collision-ground-effect}"
     if ground_sentinel in new_content:
@@ -3114,6 +3385,45 @@ def inject_domain_file(
             f"Platform roll friction {friction:.2f} px/s² "
             f"({'learned median' if n_friction else 'default'}, n={n_friction})"
         )
+
+    block_friction_sentinel = "{SE-block-roll-friction}"
+    if block_friction_sentinel in new_content:
+        bfric, n_bfric, bsrc = block_roll_friction_from_kb(world_model.kb)
+        new_content = new_content.replace(block_friction_sentinel, f"{bfric:.4f}")
+        inject_labels["block_roll_friction"] = f"{bfric:.2f}(n={n_bfric},{bsrc})"
+        _collision_inject_log(
+            f"Block roll friction {bfric:.2f} px/s² ({bsrc}, n={n_bfric})"
+        )
+
+    fall_margin_sentinel = "{SE-block-fall-edge-margin}"
+    if fall_margin_sentinel in new_content:
+        margin = BLOCK_FALL_EDGE_MARGIN_FRAC if block_fall_margin_frac is None else block_fall_margin_frac
+        margin = max(0.0, min(0.45, float(margin)))
+        new_content = new_content.replace(fall_margin_sentinel, f"{margin:.4f}")
+        inject_labels["block_fall_margin"] = f"{margin:.2f}w"
+        _collision_inject_log(
+            f"Block fall edge margin {margin:.2f} × block_width past platform edge"
+        )
+
+    # The push sets vx_block = push_ratio · vx_bird, so "bird hit at ≥ V" is
+    # "vx_block ≥ push_ratio · V" at the instant the block starts sliding.
+    shatter_ratio, _ = block_push_ratio_from_kb(world_model.kb)
+    shatter_block_vx = float(shatter_ratio) * BLOCK_SHATTER_BIRD_VX
+    for sentinel, value in (
+        ("{SE-block-shatter-clearance}", BLOCK_SHATTER_MAX_CLEARANCE_PX),
+        ("{SE-block-shatter-speed}", shatter_block_vx),
+        # bird units: block_shatter_slide_hit and the push events' slide guard
+        ("{SE-block-shatter-bird-speed}", BLOCK_SHATTER_BIRD_VX),
+    ):
+        if sentinel in new_content:
+            new_content = new_content.replace(sentinel, f"{float(value):.4f}")
+    inject_labels["block_shatter"] = (
+        f"headroom<={BLOCK_SHATTER_MAX_CLEARANCE_PX:.0f}px,bird_vx>={BLOCK_SHATTER_BIRD_VX:.0f}"
+    )
+    _collision_inject_log(
+        f"Wedged block shatters: headroom ≤ {BLOCK_SHATTER_MAX_CLEARANCE_PX:.1f} px and "
+        f"bird vx ≥ {BLOCK_SHATTER_BIRD_VX:.0f} px/s (block vx ≥ {shatter_block_vx:.1f})"
+    )
 
     push_sentinel = "{SE-block-push-ratio}"
     if push_sentinel in new_content:
@@ -3242,6 +3552,42 @@ def parse_action(line, init_angle, angel_rate, force_min=FORCE_MIN, force_rate=F
         force = max(force_min, min(FORCE_MAX, force))
         return 'set_force', round(force, 4)
     return 'shoot', init_angle - n * angel_rate
+
+
+_ROUTE_SKIP_OPS = ("set_force", "pa-twang", "pa-twang-partial", "@planend", "waiting")
+
+
+def parse_solution_events(solution_path: str) -> list:
+    """Events ENHSP printed into the solution file (needs ``-pe``).
+
+    Returns ``[(time, name, args), ...]`` in plan order — the route ENHSP
+    believes the shot takes (e.g. collision_block_bounce_off → block_fall_start →
+    collision_block_pig_kill). Actions and @PlanEND are skipped.
+    """
+    events = []
+    try:
+        with open(solution_path) as fh:
+            lines = fh.readlines()
+    except OSError:
+        return events
+    for line in lines:
+        m = re.match(r"\s*([-+0-9.eE]+)\s*:\s*\(?\s*([^\s()]+)([^)]*)\)?", line)
+        if not m:
+            continue
+        name = m.group(2)
+        if name.lower() in _ROUTE_SKIP_OPS:
+            continue
+        events.append((float(m.group(1)), name, tuple(m.group(3).split())))
+    return events
+
+
+def format_enhsp_route(events: list) -> str:
+    """``t=1.84s collision_block_bounce_off(bird_0,block_2) → ...`` (time unit 0.01 s)."""
+    if not events:
+        return "(no events printed)"
+    return " → ".join(
+        f"t={t / 100.0:.2f}s {name}({','.join(args)})" for t, name, args in events
+    )
 
 
 def parse_solution_to_actions(solution_path: str, init_angle, angel_rate,

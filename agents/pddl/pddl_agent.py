@@ -14,10 +14,18 @@ from agents.pddl.pddl_files.events.block_pig_contact import (
     print_block_pig_analysis,
     print_block_pig_win_derivation,
 )
+from agents.pddl.retry_block_reach import classify_block_reach
+from agents.pddl.pddl_files.events.block_fall import (
+    detect_block_falls,
+    dump_gt_tracks,
+    print_block_falls,
+    record_block_falls,
+)
 from agents.pddl.pddl_files.events.learn_events import (
     update_model_effects,
     update_model_effects_with_ablation,
     update_block_impulse_learning,
+    fit_block_roll_track,
     block_type_code_from_gt_name,
     resolve_block_impulse_masses,
     resolve_block_impulse_sizes,
@@ -62,6 +70,8 @@ import subprocess
 from agents.utility.vision.relations import *
 from agents.pddl.pddl_files.pddl_parser import (
     write_problem_file, parse_solution_to_actions, inject_domain_file,
+    parse_solution_events, format_enhsp_route, BLOCK_FALL_EDGE_MARGIN_FRAC,
+    partial_launch_speed, partial_launch_speed_affine,
     pddl_bird_position_before_pa_twang,
     pddl_bird_position_after_pa_twang,
     ANGLE_REPLAN_THRESHOLD_DEG,
@@ -110,6 +120,14 @@ ENHSP_TIMEOUT_SEC = 120
 ENHSP_ROLL_PASS_A_TIMEOUT_SEC = 300.0
 # ENHSP planning decision delta (-dp).
 ENHSP_DELTA_PLANNING = 2.0
+# ENHSP grounder. The default 'internal' one runs a reachability analysis that grows
+# exponentially with platforms: falling_t01 (5 platforms) died with OutOfMemoryError in
+# grounding on every pass of run_20261121_192134, even at -Xmx4g (logged as no_solution).
+# 'naive' grounds the same problem in ~0.25 s at 512M.
+ENHSP_GROUNDING = 'naive'
+# A bird→block contact counts as a push sample only if the block then rolls this far
+# (px, toward +x). Whole-pixel GT jitter is ±1 px.
+BLOCK_PUSH_MIN_TRAVEL_PX = 3.0
 # Plan-cost / makespan cap (-dl) with (:metric minimize (total-time)); None = omit.
 ENHSP_PLAN_COST_BOUND = 400.0
 # ENHSP force search is pinned to full force. SB launch speed saturates at the Mode-B
@@ -124,8 +142,9 @@ ENHSP_FORCE_MIN = FORCE_MIN
 # Forward-sim launch speed: SB |v| is flat in both angle and force (180.3-182.5 for
 # θ=9-81°, f=0.9-1.0 in run_20261104_101651), so the sim uses the learned v_bird like
 # the domain does. The BamBirds angle×scale×force model mispredicted by up to ±14.
-# Sim speed = learned v_bird × force (same as the domain's pa-twang), so partial-force
-# plans are simulated short rather than at full speed.
+# Sim speed = the domain's launch model: v_bird at full force (pa-twang), and the
+# learned pull-length model k·(19 px·force)+c for partial force (pa-twang-partial).
+# 2026-11-18: v_bird×force under-predicted partial |v| by 7-10 px/s (run_20261115_*).
 SIM_LAUNCH_SPEED_SATURATED = True
 # Domain force_rate per PDDL time unit. ENHSP only decides every -dp units, so the
 # per-unit rate is FORCE_RATE / -dp to make each decision step exactly FORCE_RATE.
@@ -229,6 +248,9 @@ class PDDLAgent(BaselineAgent):
                  platform_aim_override: bool = False,
                  block_aim_override: bool = False,
                  block_aim_fallback: bool = False,
+                 pair_split_aim: bool = False,
+                 squarehole_aim_override: bool = False,
+                 squarehole_shots: str = None,
                  planner_roll_block_only: bool = False,  # Disabled - use full problem with pig
                  disable_sim_override: bool = False,
                  planner_only: bool = True,
@@ -296,6 +318,14 @@ class PDDLAgent(BaselineAgent):
         # attempt 2's ENHSP produced dial 68.0° (the historical winner), but
         # diversification perturbed it to 74.0° and we lost 5 straight.
         self._prev_attempt_plan_source = "planner"
+        # (dial, force) of every LOST shot on the current level, so retries never
+        # re-fire a shot that already failed (run_20261115_102819 L2: 62° ×2, 50° ×2).
+        self._level_failed_shots = []
+        # (dial, force, outcome) of the first lost shot on this level that hit and
+        # moved the block above the pig; retries stay close to it (see
+        # _diversify_plan_for_retry / retry_block_reach.py).
+        self._block_reach_anchor = None
+        self._block_reach_shot_active = False
         # Class A fix: ballistic-fallback (angle, force) history for the current
         # level. Used by _calculate_fallback_shot to diversify across retries
         # instead of firing near-identical shots (see run_20260821_065726 level 1
@@ -396,6 +426,18 @@ class PDDLAgent(BaselineAgent):
         self.platform_aim_override = platform_aim_override
         self.block_aim_override = block_aim_override
         self.block_aim_fallback = bool(block_aim_fallback)
+        # Falling t08: aim at the seam of two touching balls so they split onto the pigs below.
+        self.pair_split_aim = bool(pair_split_aim)
+        self._pair_split_level = None   # level path the correction below belongs to
+        self._pair_split_corr = 0.0     # px added to the seam x on this level (closed loop)
+        self._pair_split_arc = None     # 'low' / 'high', kept for the whole level
+        self._pair_split_last = None    # aim of the last pair-split shot (for the post-shot miss)
+        self._pair_split_errors = {'low': [], 'high': []}  # model x-error per arc, across levels
+        # Squarehole FF rides the block-aim FF path with a stone-block target picker.
+        self.squarehole_aim_override = bool(squarehole_aim_override)
+        if self.squarehole_aim_override:
+            self.block_aim_override = True
+        self.squarehole_shot_schedule = self._parse_squarehole_shots(squarehole_shots)
         self.planner_roll_block_only = bool(planner_roll_block_only)
         self.planner_only = planner_only
         self.disable_sim_override = disable_sim_override
@@ -433,6 +475,11 @@ class PDDLAgent(BaselineAgent):
             )
         elif self.force_learning_mode:
             print("[PDDL] Force-learning mode — random angle+force, fit v=f(force)")
+        elif self.squarehole_aim_override:
+            print(
+                "[PDDL] Squarehole-aim FF ON — ENHSP skipped; "
+                "ballistic aim at stone SquareHole block center (falling t02)"
+            )
         elif self.block_aim_override:
             print(
                 "[PDDL] Block-aim FF ON — ENHSP skipped; "
@@ -931,6 +978,14 @@ class PDDLAgent(BaselineAgent):
             )
         return True, None
 
+    def _pull_speed_coefs(self):
+        """(k, c) of |v| = k·pull_px + c below saturation, learned by the dial-LR."""
+        lr = getattr(self, "dial_lr_shadow", None)
+        if lr is None:
+            from agents.pddl.angle_dial_complete_lr import SPEED_K_PRIOR, SPEED_C_PRIOR
+            return SPEED_K_PRIOR, SPEED_C_PRIOR
+        return float(lr.speed_k), float(lr.speed_c)
+
     def _speed_at_force(
         self, v_full: float, force: float, angle_deg: float = None,
     ) -> float:
@@ -949,7 +1004,9 @@ class PDDLAgent(BaselineAgent):
         like the domain's pa-twang).
         """
         if SIM_LAUNCH_SPEED_SATURATED:
-            return float(v_full) * float(force)
+            # Same model as the domain's pa-twang / pa-twang-partial.
+            k_pull, c_pull = self._pull_speed_coefs()
+            return partial_launch_speed(force, v_full, k_pull, c_pull)
         if angle_deg is not None:
             from agents.pddl.pddl_files.bambirds_shot_helper import (
                 angle_to_velocity,
@@ -980,7 +1037,7 @@ class PDDLAgent(BaselineAgent):
         pddl_flight = pddl_flight_angle_deg(exec_angle)
         v_portion = pddl_force_to_v_portion(planned_force)
         expected_v = self._speed_at_force(v_bird, planned_force, angle_deg=pddl_flight)
-        domain_v = float(v_bird) * float(planned_force)
+        domain_v = partial_launch_speed(planned_force, v_bird, *self._pull_speed_coefs())
         sling_h = float(getattr(sling, "height", 0) or 0)
         print(
             f"\n[EXEC MAP] === PDDL angle → game execution (direct) ===\n"
@@ -988,8 +1045,12 @@ class PDDLAgent(BaselineAgent):
             f"(flight θ = angle − {ANGLE_BIAS_DEGREES:.0f}° → {pddl_flight:.1f}°)\n"
             f"[EXEC MAP] Release: flight θ={pddl_flight:.1f}° "
             f"v_portion={v_portion:.3f} pullback≈{pullback_pixels(sling_h, planned_force):.1f}px\n"
-            f"[EXEC MAP] Speed: domain v_bird×force={domain_v:.1f} | "
+            f"[EXEC MAP] Speed: domain pa-twang={domain_v:.1f} | "
             f"expected |v|={expected_v:.1f}"
+            + (
+                " (pull-speed fit |v|={:.2f}·pull+{:.2f})".format(*self._pull_speed_coefs())
+                if SIM_LAUNCH_SPEED_SATURATED else ""
+            )
             + (
                 f" (learned LR, n={len(self.kb_force)})"
                 if self.force_lr_model is not None else " (linear, no LR yet)"
@@ -1296,6 +1357,7 @@ class PDDLAgent(BaselineAgent):
         POST_OFFSET = 2
         SLIDE_SETTLE_OFFSETS = (10, 12, 8, 15, 6, 5, POST_OFFSET)
         MIN_PLATFORM_SPEED = 25.0
+        POST_VX_FRAMES = 10  # post-landing speed window (5 px/s resolution at 50 fps)
 
         first_hit = hit_frames[0] if hit_frames else None
         n_frames = len(bird_observed_features)
@@ -1330,15 +1392,34 @@ class PDDLAgent(BaselineAgent):
             if settle_idx is None:
                 continue
 
+            # The block-hit event can fire 5-10 frames after the bird has already stopped
+            # against the block (run_20261128_180153 00046: steady 2 px/frame to frame
+            # ~127, hit event later), so also cut at the kinematic stop.
+            kin_stop = self._slide_stop_frame(bird_observed_features, settle_idx)
+            stop_at = first_hit
+            if kin_stop is not None and (stop_at is None or kin_stop < stop_at):
+                stop_at = kin_stop
+
             pre_features = bird_observed_features[collision_index]
             post_features_start = bird_observed_features[settle_idx]
-            post_features_end = bird_observed_features[settle_idx + VELOCITY_FRAMES]
+            # Post-landing slide speed over up to POST_VX_FRAMES frames (stopping short of
+            # the first block hit). A 3-frame window reads GT pixels in 16.7 px/s steps:
+            # run_20261128_130158 logged post v_x 83.3 on 62/136 landings while the GT
+            # slide was a steady ~98 px/s, which pulled the landing ratio down to 0.625.
+            post_frames = VELOCITY_FRAMES
+            while (
+                post_frames < POST_VX_FRAMES
+                and settle_idx + post_frames + 1 < n_frames
+                and (stop_at is None or settle_idx + post_frames + 1 < stop_at - 1)
+            ):
+                post_frames += 1
+            post_features_end = bird_observed_features[settle_idx + post_frames]
 
             pre_state = pre_features.copy()
             pre_state["v_x"], pre_state["v_y"] = _velocity_at(collision_index)
 
             post_state = post_features_start.copy()
-            post_dt = VELOCITY_FRAMES * FRAME_RATE
+            post_dt = post_frames * FRAME_RATE
             post_state["v_x"] = (post_features_end["x"] - post_features_start["x"]) / post_dt
             post_state["v_y"] = (post_features_end["y"] - post_features_start["y"]) / post_dt
 
@@ -1375,9 +1456,31 @@ class PDDLAgent(BaselineAgent):
                 )
                 n = len(self.kb["platform_collision"]["states"])
                 print(f"[PLATFORM LEARN] KB samples: {n}")
-                self._learn_platform_friction(bird_observed_features, settle_idx, first_hit)
+                self._learn_platform_friction(bird_observed_features, settle_idx, stop_at)
 
             break
+
+    @staticmethod
+    def _slide_stop_frame(bird_observed_features, start_idx, ref_frames=10, window=3, frac=0.5):
+        """
+        First frame where the bird's forward motion collapses (stopped against a block),
+        or None. Reference speed = median per-frame x step over the first ref_frames
+        frames; the stop is the first i whose next `window` steps sum below
+        frac·window·ref. A 3-step sum rides over ±1 px GT jitter (2,1,1,1,2 at a
+        2 px/frame slide never trips; 1,0,0 does).
+        """
+        n = len(bird_observed_features)
+        xs = [bird_observed_features[i]["x"] for i in range(start_idx, n)]
+        steps = [xs[i] - xs[i - 1] for i in range(1, len(xs))]
+        if len(steps) < ref_frames + window:
+            return None
+        ref = float(np.median(steps[:ref_frames]))
+        if ref <= 0.0:
+            return None
+        for i in range(len(steps) - window + 1):
+            if sum(steps[i:i + window]) < frac * window * ref:
+                return start_idx + i
+        return None
 
     def _learn_platform_friction(self, bird_observed_features, start_idx, stop_idx=None):
         """
@@ -1392,8 +1495,24 @@ class PDDLAgent(BaselineAgent):
         STOP_SPEED = 1.0
         MAX_SAMPLES = 200
 
+        # Frames dropped before the detected block/pig hit: the bird is already pressing
+        # into the block a few frames before the hit event, and those 2-4 stop frames
+        # dominate a quadratic fit (rolling t05 00054 GT: frames 121..137 fit ≈0 px/s²,
+        # 121..139 → 75, 121..141 → 153; the run learned 57-90 while the real slide
+        # was flat at ~98 px/s).
+        PRE_HIT_TRIM = 3
+        # Trailing stall trim: drop end frames while the mean of the last two per-frame
+        # steps is below this fraction of the stretch's median step (bird stopped
+        # against an obstacle). Two-step mean rides over ±1 px GT jitter.
+        STALL_STEP_FRAC = 0.6
+
         n = len(bird_observed_features)
-        last = n - 1 if stop_idx is None else min(n - 1, stop_idx - 1)
+        last = n - 1 if stop_idx is None else min(n - 1, stop_idx - 1 - PRE_HIT_TRIM)
+        # The hit event can lag the real stop by 5-10 frames; the kinematic stop is
+        # already the first collapsing step, so it needs no extra pre-hit trim.
+        kin_stop = self._slide_stop_frame(bird_observed_features, start_idx)
+        if kin_stop is not None:
+            last = min(last, kin_stop)
         y0 = bird_observed_features[start_idx]["y"]
         end = start_idx
         for i in range(start_idx + 1, last + 1):
@@ -1404,6 +1523,18 @@ class PDDLAgent(BaselineAgent):
             prev = bird_observed_features[i - 1]
             if i - start_idx >= MIN_FRAMES and abs(f["x"] - prev["x"]) / FRAME_RATE < STOP_SPEED:
                 break
+        if stop_idx is not None:
+            steps = [
+                bird_observed_features[i]["x"] - bird_observed_features[i - 1]["x"]
+                for i in range(start_idx + 1, end + 1)
+            ]
+            med = float(np.median(steps)) if steps else 0.0
+            # No MIN_FRAMES floor here: a short slide that ends in a stall is skipped
+            # below rather than fitted with its stop frames (run_20261128_180153 learned
+            # 287-448 px/s² from 15-frame windows that were half stall).
+            while med > 0.0 and len(steps) > 2 and (steps[-1] + steps[-2]) / 2.0 < STALL_STEP_FRAC * med:
+                steps.pop()
+                end -= 1
         if end - start_idx < MIN_FRAMES:
             print(f"[FRICTION LEARN] skip — flat stretch {end - start_idx} frames < {MIN_FRAMES}")
             return None
@@ -1411,10 +1542,12 @@ class PDDLAgent(BaselineAgent):
         ts = np.arange(end - start_idx + 1) * FRAME_RATE
         xs = np.array([bird_observed_features[i]["x"] for i in range(start_idx, end + 1)], dtype=float)
         c2, v0, _ = np.polyfit(ts, xs, 2)
-        if abs(v0) < MIN_START_SPEED:
-            print(f"[FRICTION LEARN] skip — start speed {v0:.1f} < {MIN_START_SPEED}")
+        # The domain only slides rightward birds; a leftward stretch is the bird
+        # rebounding off a block (logged v0=-21..-39 in run_20261128_130158).
+        if v0 < MIN_START_SPEED:
+            print(f"[FRICTION LEARN] skip — start speed {v0:.1f} < {MIN_START_SPEED} (not a forward slide)")
             return None
-        decel = max(0.0, -2.0 * c2 * np.sign(v0))
+        decel = max(0.0, -2.0 * c2)
 
         entry = self.kb.setdefault("_platform_friction", {"samples": []})
         entry["samples"].append(float(decel))
@@ -1630,34 +1763,62 @@ class PDDLAgent(BaselineAgent):
             f"Δx={block_dx:+.1f} Δy={block_dy:+.1f}"
         )
 
-        self._learn_block_push_ratio(
-            bird_vx, block_vx_pre, block_dx, settle_idx - contact_index
+        self._learn_block_roll(
+            bird_vx, block_vx_pre, block_features, contact_index, first_hit
         )
         update_block_impulse_learning(self.kb, pre_state, post_state, meta=meta)
 
-    def _learn_block_push_ratio(self, bird_vx, block_vx_pre, block_dx, n_frames):
+    def _learn_block_roll(self, bird_vx, block_vx_pre, block_features, contact_index, stop_idx):
         """
-        Store block rolling vx / bird vx for a push of a resting block.
-        Block vx is the mean over contact→settle (3-frame velocities are 16.7 px/s quantized).
+        Learn the push from the block's whole track (contact → rest), not a 0.2 s window:
+        push ratio = block launch speed v0 / bird vx, and the block's own roll friction.
+        Stored in kb['_block_roll'] (push_samples, friction_samples); the domain uses
+        these for {SE-block-push-ratio} and {SE-block-roll-friction}.
         """
         MAX_RESTING_BLOCK_VX = 20.0
         MIN_BIRD_VX = 25.0
-        if n_frames <= 0 or bird_vx < MIN_BIRD_VX or abs(block_vx_pre) > MAX_RESTING_BLOCK_VX:
+        MAX_SAMPLES = 200
+        if bird_vx < MIN_BIRD_VX or abs(block_vx_pre) > MAX_RESTING_BLOCK_VX:
             print(
                 f"[BLOCK PUSH LEARN] skip — bird_vx={bird_vx:.1f} "
-                f"block_vx_pre={block_vx_pre:.1f} frames={n_frames}"
+                f"block_vx_pre={block_vx_pre:.1f}"
             )
             return
-        block_vx = block_dx / (n_frames * 0.02)
-        ratio = max(0.0, block_vx / bird_vx)
-        store = self.kb.setdefault("_block_push", {"samples": []})
-        store["samples"].append(float(ratio))
-        if len(store["samples"]) > 200:
-            del store["samples"][:-200]
+        xs = [float(f["x"]) for f in block_features]
+        ys = [float(f["y"]) for f in block_features]
+        fit = fit_block_roll_track(xs, ys, contact_index, stop_idx)
+        if fit is None:
+            print("[BLOCK PUSH LEARN] skip — block track too short to fit")
+            return
+        # Contact without a roll (bird grazed the top, or the hit went into the wall /
+        # lid / ledge) is not a push sample. These 0.000-0.07 ratios used to be half the
+        # samples and dragged the median from ~0.16 to 0.03-0.05, so ENHSP could no
+        # longer roll a ball off its ledge (run_20261121_233607: 9 levels unsolvable).
+        if fit["travel"] < BLOCK_PUSH_MIN_TRAVEL_PX:
+            print(
+                f"[BLOCK PUSH LEARN] skip — no roll (travel={fit['travel']:+.1f}px "
+                f"< {BLOCK_PUSH_MIN_TRAVEL_PX:.0f}px, v0={fit['v0']:.1f}, bird_vx={bird_vx:.1f})"
+            )
+            return
+        ratio = max(0.0, fit["v0"] / bird_vx)
+        store = self.kb.setdefault("_block_roll", {"push_samples": [], "friction_samples": []})
+        store["push_samples"].append(float(ratio))
+        del store["push_samples"][:-MAX_SAMPLES]
+        if fit["decel"] is not None and fit["decel"] > 0:
+            store["friction_samples"].append(float(fit["decel"]))
+            del store["friction_samples"][:-MAX_SAMPLES]
+        status = "truncated" if fit["truncated"] else f"rest@{fit['rest_idx']}"
+        if fit["left_surface"]:
+            status += ", left surface"
+        decel_txt = f"{fit['decel']:.1f}" if fit["decel"] is not None else "n/a"
+        fr = store["friction_samples"]
         print(
-            f"[BLOCK PUSH LEARN] ratio={ratio:.3f} (block_vx={block_vx:.1f} / "
-            f"bird_vx={bird_vx:.1f}) n={len(store['samples'])} "
-            f"median={float(np.median(store['samples'])):.3f}"
+            f"[BLOCK PUSH LEARN] roll travel={fit['travel']:+.1f}px over {fit['duration']:.2f}s "
+            f"({status}) v0={fit['v0']:.1f} decel={decel_txt} px/s² | "
+            f"ratio={ratio:.3f} (v0 / bird_vx={bird_vx:.1f}) "
+            f"n={len(store['push_samples'])} median={float(np.median(store['push_samples'])):.3f} | "
+            f"block friction median="
+            f"{(f'{float(np.median(fr)):.1f}' if fr else 'n/a')} (n={len(fr)})"
         )
 
     def _boost_platform_kb_on_thread_b(
@@ -2149,6 +2310,7 @@ class PDDLAgent(BaselineAgent):
             gap_nudge = float(getattr(self, "_last_gap_nudge", 0.0) or 0.0)
         elif (
             self.override_angle is None
+            and getattr(self, "_last_plan_source", "") != "pair_split_aim"
             and not self.disable_sim_override
             and not self.disable_forward_sim
         ):
@@ -2224,9 +2386,34 @@ class PDDLAgent(BaselineAgent):
             from src.utils.point2D import Point2D
             target_flight = pddl_flight_angle_deg(exec_angle)
             mag = mode_b_scaled_mag(float(sling.height), planned_force)
-            rx, ry = aim_shadow.release_for(
-                target_flight, float(sling.X), float(sling.Y), float(sling.height), mag,
-            )
+            if hasattr(aim_shadow, "best_release"):
+                # Pixel lattice: pick the release pixel whose predicted (θ, |v|) arc
+                # best matches the planned arc up to the goal pig.
+                nx, ny = aim_shadow.release_for(
+                    target_flight, float(sling.X), float(sling.Y), float(sling.height), mag,
+                )
+                target_x = self._goal_pig_x(getattr(self, "_last_problem_data", None))
+                if target_x is None:
+                    target_x = float(planned_launch["launch_x"]) + 250.0
+                gravity = float(self.world_model.hyperparams_values.get(Params.gravity, 85))
+                rx, ry, info = aim_shadow.best_release(
+                    target_flight, float(planned_launch["speed"]),
+                    float(sling.X), float(sling.Y), float(sling.height), mag,
+                    (float(planned_launch["launch_x"]), float(planned_launch["launch_y"])),
+                    target_x, gravity, v_full=float(v_bird),
+                )
+                print(
+                    f"[AIM LATTICE] plan θ={target_flight:.2f}° |v|={planned_launch['speed']:.1f} "
+                    f"(force {planned_force:.2f}, pull {mag:.1f}px) → release ({rx}, {ry}) "
+                    f"[nominal ({nx}, {ny})] predicted θ={info['theta']:.2f}° "
+                    f"|v|={info['speed']:.1f} pull={info['mag']:.2f}px, "
+                    f"max arc gap to x={target_x:.0f}: {info['miss']:.1f}px"
+                )
+                self._last_aim_prediction = dict(info, rx=rx, ry=ry)
+            else:
+                rx, ry = aim_shadow.release_for(
+                    target_flight, float(sling.X), float(sling.Y), float(sling.height), mag,
+                )
             release_point = Point2D(rx, ry)
             print(
                 f"[AIM MODEL] {self.aim_model}: flight target {target_flight:.2f}° "
@@ -2393,6 +2580,8 @@ class PDDLAgent(BaselineAgent):
         else:
             bird_observed_trajectory = groundtruth_trajectories[active_bird_key]
             bird_observed_features = objects_features[active_bird_key]
+        if getattr(self, "_last_plan_source", "") == "pair_split_aim":
+            self._pair_split_record_outcome(bird_observed_trajectory)
         
         event_indexes = sorted([val for values in event_indexes_by_event.values() for val in values])
         parts = np.split(bird_observed_trajectory, event_indexes)
@@ -2423,7 +2612,23 @@ class PDDLAgent(BaselineAgent):
             print_block_pig_analysis(_bp_analysis)
         except Exception as _bp_exc:
             print(f"[BLOCK-PIG] analysis skipped: {_bp_exc}")
-        
+
+        # Block free-fall detection (the domain's block_falling process) + GT dump.
+        try:
+            _fall_g = float(self.world_model.hyperparams_values.get(Params.gravity, 85.5))
+            _falls = detect_block_falls(objects_features, groundtruth_objects, gravity=_fall_g)
+            print_block_falls(_falls)
+            if should_learn:
+                record_block_falls(self.kb, _falls)
+            dump_gt_tracks(
+                groundtruth_trajectories,
+                groundtruth_objects,
+                level_path=self.get_current_level_path(),
+                extra={"angle": angle, "falls": [f.summary() for f in _falls]},
+            )
+        except Exception as _fall_exc:
+            print(f"[BLOCK-FALL] analysis skipped: {_fall_exc}")
+
         # 3. Process collision effects (bounce physics)
         # DISABLED FOR DIRECT HIT MODE - collision learning from ground bounces
         # corrupts the physics model. Only enable if you need bounce predictions.
@@ -2662,6 +2867,14 @@ class PDDLAgent(BaselineAgent):
         # Trim 2 frames from end of first_segment for cleaner RMSE (avoid noisy impact transition)
         first_segment_trimmed = first_segment[:-2] if len(first_segment) > 5 else first_segment
 
+        # Defaults for the empty-segment path: both are read later on the
+        # outcome path (_log_sim_vs_game_comparison / _show_pddl_visualizations_on_loss).
+        launch = None
+        world_model_params = {
+            'gravity': self.world_model.hyperparams_values.get(Params.gravity, 85),
+            'velocity': self.world_model.hyperparams_values.get(Params.velocity, 180)
+        }
+
         if len(first_segment_trimmed) == 0:
             print(
                 "[SEGMENT 0 DEBUG] Empty trimmed segment — skipping launch estimate, "
@@ -2718,7 +2931,10 @@ class PDDLAgent(BaselineAgent):
             except Exception as e:
                 print(f"[PIVOT SHADOW] observe failed: {e}")
             try:
-                self.dial_lr_shadow.observe(launch["theta_deg"], fit_frames=launch.get("fit_frames"))
+                self.dial_lr_shadow.observe(
+                    launch["theta_deg"], fit_frames=launch.get("fit_frames"),
+                    v_meas=launch.get("v_meas"),
+                )
             except Exception as e:
                 print(f"[ANGLE DIAL LR] observe failed: {e}")
 
@@ -3048,6 +3264,16 @@ class PDDLAgent(BaselineAgent):
                 )
                 # Bump retry counter and signal main loop to restart the same level.
                 self._current_level_retry_index = this_attempt_number
+                diag = getattr(self, "_last_shot_diag", None) or {}
+                if "planned_angle" in diag and "force" in diag:
+                    self._level_failed_shots.append(
+                        (float(diag["planned_angle"]), float(diag["force"]))
+                    )
+                    self._note_block_reach_for_retry(
+                        groundtruth_trajectories, groundtruth_objects,
+                        active_bird_key, float(diag["planned_angle"]),
+                        float(diag["force"]),
+                    )
                 # Remember what THIS attempt shot so the next attempt's
                 # diversifier can tell whether the raw ENHSP plan has already
                 # been fired (see _prev_attempt_plan_source docstring).
@@ -3171,7 +3397,8 @@ class PDDLAgent(BaselineAgent):
         if not should_retry_level:
             time.sleep(3)
 
-    def _aim_angle_at_point(self, ref_x, ref_y, target_x, target_y, force):
+    def _aim_angle_at_point(self, ref_x, ref_y, target_x, target_y, force,
+                            prefer_low_arc: bool = True):
         """Iteratively solve ballistic angle from pa-twang launch point to target."""
         v_bird = float(self.world_model.hyperparams_values.get(Params.velocity, 180))
         gravity = float(self.world_model.hyperparams_values.get(Params.gravity, 85))
@@ -3189,6 +3416,7 @@ class PDDLAgent(BaselineAgent):
                 target_y,
                 launch["speed"],
                 gravity,
+                prefer_low_arc=prefer_low_arc,
             )
             if new_angle is None:
                 break
@@ -3381,6 +3609,82 @@ class PDDLAgent(BaselineAgent):
         )
         return candidates[0]
 
+    @staticmethod
+    def _parse_squarehole_shots(spec):
+        """'1.0:low,0.8:high' -> [(1.0, 'low'), (0.8, 'high')]."""
+        default = "1.0:low,0.8:low,0.6:low,1.0:high,0.8:high"
+        out = []
+        for tok in (spec or default).split(","):
+            tok = tok.strip()
+            if not tok:
+                continue
+            f_str, _, arc = tok.partition(":")
+            arc = (arc or "low").strip().lower()
+            if arc not in ("low", "high"):
+                raise ValueError(f"--squarehole-shots: bad arc {arc!r} in {tok!r}")
+            f = float(f_str)
+            if not (FORCE_MIN - 1e-9 <= f <= FORCE_MAX + 1e-9):
+                raise ValueError(
+                    f"--squarehole-shots: force {f} outside [{FORCE_MIN}, {FORCE_MAX}]"
+                )
+            out.append((f, arc))
+        if not out:
+            raise ValueError("--squarehole-shots: empty schedule")
+        return out
+
+    def _log_predicted_impact(self, ref_x, ref_y, target_x, target_y, angle, force):
+        """Print launch speed and ballistic impact velocity at the target (PDDL coords)."""
+        v_bird = float(self.world_model.hyperparams_values.get(Params.velocity, 180))
+        g = float(self.world_model.hyperparams_values.get(Params.gravity, 85))
+        launch = pddl_planned_launch_state(
+            angle, ref_x, ref_y, force, v_bird,
+            force_lr_model=self.force_lr_model,
+            speed_at_force=self._speed_at_force,
+        )
+        v0 = float(launch["speed"])
+        th = math.radians(float(launch["flight_angle_deg"]))
+        vx = v0 * math.cos(th)
+        vy0 = v0 * math.sin(th)
+        if vx <= 1e-6:
+            return
+        t_hit = (target_x - float(launch["launch_x"])) / vx
+        vy = vy0 - g * t_hit
+        v_imp = math.hypot(vx, vy)
+        print(
+            f"[SQUAREHOLE FF] dial={angle:.1f} force={force:.2f} |v0|={v0:.1f} -> "
+            f"predicted impact |v|={v_imp:.1f} (vx={vx:.1f}, vy={vy:+.1f}, "
+            f"dir={math.degrees(math.atan2(vy, vx)):+.1f} deg)"
+        )
+
+    @staticmethod
+    def _pick_stone_squarehole_target(block_objects, platform_objects, sling_ref_x):
+        """
+        Falling t02 (Phy-Q 2_2_2): the only stone block is the SquareHole on the
+        left ledge (the circle is wood, the RectFat is ice). Vision classifies by
+        material only, so pick stone blocks; if several, prefer the most square
+        AABB, then the one nearest the sling. Returns (bk, bl, pk_or_None, pl_or_None).
+        """
+        stone = [
+            (bk, bl) for bk, bl in (block_objects or {}).items()
+            if str(bl.get("_block_type", "")).lower() == "stone"
+        ]
+        if not stone:
+            return None
+
+        def squareness(bl):
+            w, h = float(bl["block_width"]), float(bl["block_height"])
+            return abs(w - h) / max(w, h, 1e-6)
+
+        stone.sort(key=lambda p: (
+            round(squareness(p[1]), 2),
+            abs(float(p[1]["x_block"]) - float(sling_ref_x)),
+        ))
+        bk, bl = stone[0]
+        for pk, pl in (platform_objects or {}).items():
+            if PDDLAgent._block_resting_on_platform(bl, pl):
+                return bk, bl, pk, pl
+        return bk, bl, None, None
+
     def _log_block_aim_selection(
         self,
         block_objects,
@@ -3492,9 +3796,14 @@ class PDDLAgent(BaselineAgent):
         ref = self.tp.get_reference_point(sling)
         ref_x, ref_y = float(ref.X), float(640 - ref.Y)
 
-        picked = self._pick_on_platform_block_target(
-            block_objects, platform_objects, ref_x,
-        )
+        if getattr(self, "squarehole_aim_override", False):
+            picked = self._pick_stone_squarehole_target(
+                block_objects, platform_objects, ref_x,
+            )
+        else:
+            picked = self._pick_on_platform_block_target(
+                block_objects, platform_objects, ref_x,
+            )
         self._log_block_aim_selection(
             block_objects, platform_objects, ref_x, picked,
         )
@@ -3509,12 +3818,227 @@ class PDDLAgent(BaselineAgent):
         print(
             f"[BLOCK AIM FF] Target {bk} on {pk} center=({target_x:.1f}, {target_y:.1f})"
         )
-        angle = self._aim_angle_at_point(ref_x, ref_y, target_x, target_y, force)
+        low_arc = True
+        if getattr(self, "squarehole_aim_override", False):
+            sched = self.squarehole_shot_schedule
+            k = int(getattr(self, "_current_level_retry_index", 0) or 0)
+            force, arc = sched[k % len(sched)]
+            low_arc = arc != "high"
+            print(
+                f"[SQUAREHOLE FF] attempt {k + 1}: schedule entry "
+                f"{k % len(sched) + 1}/{len(sched)} -> force={force:.2f} arc={arc}"
+            )
+        angle = self._aim_angle_at_point(
+            ref_x, ref_y, target_x, target_y, force, prefer_low_arc=low_arc,
+        )
+        if getattr(self, "squarehole_aim_override", False):
+            self._log_predicted_impact(ref_x, ref_y, target_x, target_y, angle, force)
         self._log_block_aim_ballistic(
             ref_x, ref_y, target_x, target_y, angle, force, bk, pk,
         )
         print(f"[BLOCK AIM FF] Ballistic angle={angle:.1f}° force={force:.2f}")
         return angle, force
+
+    # ------------------------------------------------------------------ pair split (falling t08)
+    PAIR_SPLIT_BIRD_R = 4.0            # bird radius (PDDL px), as in the GT contact analysis
+    PAIR_SPLIT_MIN_DESCENT_DEG = 40.0  # flatter arrivals touch the near ball first
+    PAIR_SPLIT_MAX_CORR = 25.0
+
+    @staticmethod
+    def _find_touching_ball_pair(problem_data: dict):
+        """
+        Two ball-like (near-square AABB) blocks side by side at the same height,
+        touching (|gap| <= 3 px), with at least one pig below them. Falling t08:
+        two stone balls on a perch, one pig under the left ball, one right of the
+        right ball. Returns dict(left, right, n_pigs) or None.
+        """
+        balls = []
+        for k, b in (problem_data or {}).items():
+            if not k.startswith("block_"):
+                continue
+            w, h = float(b["block_width"]), float(b["block_height"])
+            if 10.0 <= w <= 26.0 and abs(w - h) <= 2.5:
+                balls.append((float(b["x_block"]), float(b["y_block"]), w, h, k))
+        pigs = [
+            (float(p["x_pig"]), float(p["y_pig"]))
+            for k, p in (problem_data or {}).items() if k.startswith("pig_")
+        ]
+        best = None
+        for a in balls:
+            for b in balls:
+                if a[0] >= b[0] or abs(a[1] - b[1]) > 3.0:
+                    continue
+                gap = (b[0] - a[0]) - (a[2] + b[2]) / 2.0
+                if abs(gap) > 3.0:
+                    continue
+                n_pigs = sum(
+                    1 for px, py in pigs
+                    if a[0] - 40.0 <= px <= b[0] + 40.0 and py < a[1]
+                )
+                if n_pigs and (best is None or n_pigs > best["n_pigs"]):
+                    best = {"left": a, "right": b, "n_pigs": n_pigs}
+        return best
+
+    def _pair_split_crossing(self, ref_x, ref_y, dial, force, target_y):
+        """Model flight for a dial: (x, descent_deg) where the descending branch crosses target_y."""
+        v_bird = float(self.world_model.hyperparams_values.get(Params.velocity, 180))
+        g = float(self.world_model.hyperparams_values.get(Params.gravity, 85))
+        launch = pddl_planned_launch_state(
+            dial, ref_x, ref_y, force, v_bird,
+            force_lr_model=self.force_lr_model,
+            speed_at_force=self._speed_at_force,
+        )
+        th = math.radians(float(launch["flight_angle_deg"]))
+        v0 = float(launch["speed"])
+        vx, vy0 = v0 * math.cos(th), v0 * math.sin(th)
+        disc = vy0 * vy0 - 2.0 * g * (target_y - float(launch["launch_y"]))
+        if vx <= 1e-6 or disc < 0.0:
+            return None
+        t = (vy0 + math.sqrt(disc)) / g
+        vy = vy0 - g * t
+        return float(launch["launch_x"]) + vx * t, math.degrees(math.atan2(-vy, vx))
+
+    def _pair_split_solutions(self, ref_x, ref_y, target_x, target_y, force):
+        """
+        Every model dial whose descending branch crosses (target_x, target_y):
+        list of dict(dial, x, descent, px_per_deg, arc), lowest dial first.
+        """
+        sols = []
+        step = 0.25
+        prev = None
+        d = float(self.min_deg)
+        while d <= float(self.max_deg) + 1e-9:
+            c = self._pair_split_crossing(ref_x, ref_y, d, force, target_y)
+            if c is not None and prev is not None:
+                e0, e1 = prev[1][0] - target_x, c[0] - target_x
+                if e0 == 0.0 or e0 * e1 < 0.0:
+                    dial = prev[0] + step * (e0 / (e0 - e1) if e0 != e1 else 0.0)
+                    cc = self._pair_split_crossing(ref_x, ref_y, dial, force, target_y)
+                    lo = self._pair_split_crossing(ref_x, ref_y, dial - 0.5, force, target_y)
+                    hi = self._pair_split_crossing(ref_x, ref_y, dial + 0.5, force, target_y)
+                    if cc is not None:
+                        sens = abs(hi[0] - lo[0]) if (lo and hi) else float("inf")
+                        sols.append({"dial": dial, "x": cc[0], "descent": cc[1], "px_per_deg": sens})
+            prev = (d, c) if c is not None else None
+            d += step
+        for s_ in sols:
+            # a lone solution can be either arc: label by its dial, not by its rank
+            s_["arc"] = "high" if s_["dial"] >= 50.0 else "low"
+        return sols
+
+    def _compute_pair_split_shot(self, problem_data: dict, sling):
+        """
+        Falling t08: aim the bird's centre at the seam of two touching balls, at the
+        height where it touches both (sqrt((r+rb)^2 - (d/2)^2) above their centres).
+        In GT the 2 seam hits pushed the left ball left and the right ball right, and both fell.
+        Arc: least aim-sensitive one that still arrives steeper than PAIR_SPLIT_MIN_DESCENT_DEG,
+        kept for the whole level so the per-level miss correction stays valid.
+        Returns (dial, force) or None when there is no such pair.
+        """
+        pair = self._find_touching_ball_pair(problem_data)
+        if pair is None:
+            return None
+        level = self.get_current_level_path()
+        if self._pair_split_level != level:
+            self._pair_split_level = level
+            self._pair_split_corr = 0.0
+            self._pair_split_arc = None
+            self._pair_split_last = None
+        (xl, yl, wl, _hl, kl), (xr, yr, wr, _hr, kr) = pair["left"], pair["right"]
+        r = (wl + wr) / 4.0
+        half = (xr - xl) / 2.0
+        rb = self.PAIR_SPLIT_BIRD_R
+        seam_x = (xl + xr) / 2.0
+        target_y = (yl + yr) / 2.0 + math.sqrt(max(0.0, (r + rb) ** 2 - half ** 2))
+        force = FORCE_MAX
+        ref = self.tp.get_reference_point(sling)
+        ref_x, ref_y = float(ref.X), float(640 - ref.Y)
+
+        sols = self._pair_split_solutions(ref_x, ref_y, seam_x, target_y, force)
+        if not sols:
+            print(f"[PAIR SPLIT] {kl}+{kr} seam ({seam_x:.1f},{target_y:.1f}) out of model reach — using planner")
+            return None
+        for s_ in sols:
+            print(
+                f"[PAIR SPLIT]   option {s_['arc']:4s}: dial={s_['dial']:.2f} descent={s_['descent']:.1f} deg "
+                f"sensitivity={s_['px_per_deg']:.1f} px/deg"
+            )
+        steep = [s_ for s_ in sols if s_["descent"] >= self.PAIR_SPLIT_MIN_DESCENT_DEG] or sols
+        if self._pair_split_arc is None or not any(s_["arc"] == self._pair_split_arc for s_ in steep):
+            self._pair_split_arc = min(steep, key=lambda s_: s_["px_per_deg"])["arc"]
+            errs = self._pair_split_errors.get(self._pair_split_arc) or []
+            if errs:
+                # prior from earlier levels: undo the model's typical x error on this arc
+                self._pair_split_corr = -float(np.median(errs[-10:]))
+        arc = self._pair_split_arc
+        corr = max(-self.PAIR_SPLIT_MAX_CORR, min(self.PAIR_SPLIT_MAX_CORR, self._pair_split_corr))
+        aim_x = seam_x + corr
+        aimed = [s_ for s_ in self._pair_split_solutions(ref_x, ref_y, aim_x, target_y, force) if s_["arc"] == arc]
+        if not aimed:
+            aimed = [s_ for s_ in sols if s_["arc"] == arc]
+            aim_x = seam_x
+        pick = aimed[0]
+        dial = max(self.min_deg, min(self.max_deg, pick["dial"]))
+        print(
+            f"[PAIR SPLIT] {kl}@({xl:.1f},{yl:.1f}) + {kr}@({xr:.1f},{yr:.1f}) pigs_below={pair['n_pigs']} | "
+            f"seam=({seam_x:.1f},{target_y:.1f}) corr={corr:+.1f}px -> aim x={aim_x:.1f} | "
+            f"arc={arc} dial={dial:.2f} descent={pick['descent']:.1f} deg force={force:.2f}"
+        )
+        self._pair_split_last = {
+            "seam_x": seam_x, "aim_x": aim_x, "target_y": target_y, "arc": arc,
+            "contact_y": (yl + yr) / 2.0 + r + rb, "dial": dial,
+        }
+        self._allow_gap_clearance_nudge = False
+        return dial, force
+
+    def _pair_split_record_outcome(self, bird_trajectory) -> None:
+        """
+        Fit a parabola to the bird's flight before it can touch the balls, read where it
+        crossed the seam height, and shift the next aim on this level by the miss.
+        """
+        last = getattr(self, "_pair_split_last", None)
+        if not last:
+            return
+        try:
+            tr = np.asarray(bird_trajectory, dtype=float)
+            if tr.ndim != 2 or len(tr) < 8:
+                print("[PAIR SPLIT] post-shot: trajectory too short to measure the miss")
+                return
+            apex = int(np.argmax(tr[:, 1]))
+            end = len(tr)
+            for i in range(apex, len(tr)):
+                if tr[i, 1] < last["contact_y"] + 1.0:
+                    end = i
+                    break
+            seg = tr[:end]
+            if len(seg) < 8 or end <= apex + 1:
+                print("[PAIR SPLIT] post-shot: no clean descent before contact height — miss not measured")
+                return
+            t = np.arange(len(seg), dtype=float)
+            px = np.polyfit(t, seg[:, 0], 1)
+            py = np.polyfit(t, seg[:, 1], 2)
+            a, b, c = py[0], py[1], py[2] - last["target_y"]
+            disc = b * b - 4 * a * c
+            if a >= 0 or disc < 0:
+                print("[PAIR SPLIT] post-shot: parabola fit failed — miss not measured")
+                return
+            t_hit = max((-b + math.sqrt(disc)) / (2 * a), (-b - math.sqrt(disc)) / (2 * a))
+            x_meas = float(np.polyval(px, t_hit))
+            model_err = x_meas - last["aim_x"]
+            miss = x_meas - last["seam_x"]
+            errs = self._pair_split_errors.setdefault(last["arc"], [])
+            errs.append(model_err)
+            del errs[:-20]
+            self._pair_split_corr = max(
+                -self.PAIR_SPLIT_MAX_CORR, min(self.PAIR_SPLIT_MAX_CORR, self._pair_split_corr - miss)
+            )
+            print(
+                f"[PAIR SPLIT] post-shot: crossed seam height at x={x_meas:.1f} "
+                f"(seam {last['seam_x']:.1f}, aimed {last['aim_x']:.1f}) miss={miss:+.1f}px "
+                f"model_err={model_err:+.1f}px -> next corr on this level {self._pair_split_corr:+.1f}px"
+            )
+        except Exception as exc:
+            print(f"[PAIR SPLIT] post-shot measurement failed: {exc}")
 
     def _block_ballistic_fallback_angle(
         self,
@@ -4107,7 +4631,14 @@ class PDDLAgent(BaselineAgent):
         """Clear per-level retry state (level finalized, or SB moved to another level)."""
         self._current_level_retry_index = 0
         self._prev_attempt_plan_source = "planner"
+        self._level_failed_shots = []
+        self._block_reach_anchor = None
+        self._block_reach_shot_active = False
         self._current_level_fallback_history = []
+        self._pair_split_corr = 0.0
+        self._pair_split_arc = None
+        self._pair_split_last = None
+        self._pair_split_level = None
         self._retry_current_level = False
         self._release_nudge_delta = None
         self._skip_retry_diversify = False
@@ -4279,6 +4810,16 @@ class PDDLAgent(BaselineAgent):
         (+12.0, 0.0),
         (-12.0, 0.0),
     )
+    # Used only when the raw plan and every scheduled step already lost.
+    _RETRY_EXTRA_DIAL_OFFSETS = (+3.0, -3.0, +9.0, -9.0, +15.0, -15.0)
+    # Two dials closer than this (same force) count as the same shot.
+    _RETRY_SAME_SHOT_DIAL_TOL_DEG = 1.5
+    # Dial offsets for retries when ENHSP is unsolvable and the platform-top
+    # fallback fires. Without them the fallback repeats one angle on every
+    # attempt (run_20261108_145013: 45° ×5 on 27/29 rolling_t05 levels, all
+    # lost; the two wins came from 29° and 42°). Biased low: flatter shots
+    # keep more horizontal speed after landing.
+    _FALLBACK_RETRY_DIAL_OFFSETS = (-6.0, -12.0, -16.0, +6.0)
     # Probed after ENHSP parse to retain planner plans that sim can execute.
     _PRE_SIM_GATE_DIAL_DELTAS = (
         +3.0, -3.0, +6.0, -6.0, +9.0, -9.0, +12.0, -12.0,
@@ -4407,9 +4948,9 @@ class PDDLAgent(BaselineAgent):
     ) -> tuple:
         """Perturb ENHSP plan on retries to explore alternative trajectories.
 
-        Attempt 0 (first play) → unchanged. Attempts 1..N cycle through the
-        ``_RETRY_DIVERSIFY_SCHEDULE`` so 5 attempts on a level fire 5 distinct
-        (angle, force) pairs instead of repeating the same failing ENHSP shot.
+        Attempt 0 (first play) → unchanged. On retries the raw ENHSP plan fires
+        first if it has not been lost yet on this level; otherwise the first
+        schedule step that is not an already-lost shot (``_level_failed_shots``).
         Perturbed dial is clamped to the executable range and force to
         [0.5, 1.0]. Test levels never retry so this is naturally train-only.
 
@@ -4424,48 +4965,155 @@ class PDDLAgent(BaselineAgent):
         pushed it to 74.0° for a fifth-straight loss — with the "fresh plan"
         exemption attempt 2 would have fired 68.0° raw.
         """
+        self._block_reach_shot_active = False
         retry_index = int(getattr(self, "_current_level_retry_index", 0) or 0)
         if retry_index <= 0:
             return planned_angle, planned_force
         if getattr(self, "_release_nudge_delta", None) is not None:
             return planned_angle, planned_force
+        anchored = self._block_reach_retry_shot()
+        if anchored is not None:
+            self._skip_retry_diversify = False
+            self._block_reach_shot_active = True
+            return anchored
         if getattr(self, "_skip_retry_diversify", False):
             self._skip_retry_diversify = False
             return planned_angle, planned_force
-        prev_source = str(getattr(self, "_prev_attempt_plan_source", "planner") or "planner")
-        if prev_source not in self._PLANNER_PLAN_SOURCES:
-            print(
-                f"[RETRY-DIVERSIFY] Attempt {retry_index + 1}: previous attempt used "
-                f"'{prev_source}' — firing fresh ENHSP plan un-perturbed "
-                f"(dial {planned_angle:.1f}°, force {planned_force:.2f})."
-            )
-            return planned_angle, planned_force
-
-        schedule = self._RETRY_DIVERSIFY_SCHEDULE
-        slot = retry_index - 1
-        label = "standard"
-        if getattr(self, "_near_miss_active", False) and slot < len(self._RETRY_NEAR_MISS_SCHEDULE):
-            schedule = self._RETRY_NEAR_MISS_SCHEDULE
-            label = "near-miss micro"
-        elif getattr(self, "_near_miss_active", False):
-            slot = slot - len(self._RETRY_NEAR_MISS_SCHEDULE)
-
-        dial_delta, force_delta = schedule[slot % len(schedule)]
+        # Candidates in order: the raw ENHSP plan first (fire the planner's own
+        # shot before guessing), then micro offsets after a near-miss, then the
+        # standard ±6/±12 steps, then wider fill-ins. The first candidate that
+        # is not a shot already lost on this level wins — a retry never re-fires
+        # a known failure (run_20261115_102819: L2 fired 62° ×2 and 50° ×2;
+        # ENHSP's own 65° was never fired).
+        failed = list(getattr(self, "_level_failed_shots", []) or [])
         exec_min, exec_max = self._planner_executable_dial_bounds()
         dial_min = max(exec_min, float(self.min_deg))
         dial_max = min(exec_max, float(self.max_deg))
-        new_angle = max(dial_min, min(dial_max, float(planned_angle) + dial_delta))
-        new_force = max(0.5, min(1.0, float(planned_force) + force_delta))
-        # No-op if clamping ate the entire perturbation.
-        if abs(new_angle - planned_angle) < 1e-3 and abs(new_force - planned_force) < 1e-3:
-            return planned_angle, planned_force
+
+        candidates = [((0.0, 0.0), "raw ENHSP")]
+        if getattr(self, "_near_miss_active", False):
+            candidates += [(d, "near-miss micro") for d in self._RETRY_NEAR_MISS_SCHEDULE]
+        candidates += [(d, "standard") for d in self._RETRY_DIVERSIFY_SCHEDULE]
+        candidates += [((dd, 0.0), "fill-in") for dd in self._RETRY_EXTRA_DIAL_OFFSETS]
+
+        for (dial_delta, force_delta), label in candidates:
+            new_angle = max(dial_min, min(dial_max, float(planned_angle) + dial_delta))
+            new_force = max(0.5, min(1.0, float(planned_force) + force_delta))
+            if self._shot_already_failed(new_angle, new_force, failed):
+                continue
+            if label == "raw ENHSP":
+                print(
+                    f"[RETRY-DIVERSIFY] Attempt {retry_index + 1}: ENHSP plan not yet "
+                    f"fired on this level — firing it un-perturbed "
+                    f"(dial {new_angle:.1f}°, force {new_force:.2f})."
+                )
+            else:
+                print(
+                    f"[RETRY-DIVERSIFY] Attempt {retry_index + 1}: {label} perturbation "
+                    f"(dial {planned_angle:.1f}° → {new_angle:.1f}°, "
+                    f"force {planned_force:.2f} → {new_force:.2f}; "
+                    f"dial{dial_delta:+.1f}°, force{force_delta:+.2f}; "
+                    f"skipping {len(failed)} lost shot(s))"
+                )
+            return new_angle, new_force
+
         print(
-            f"[RETRY-DIVERSIFY] Attempt {retry_index + 1}: {label} perturbation "
-            f"(dial {planned_angle:.1f}° → {new_angle:.1f}°, "
-            f"force {planned_force:.2f} → {new_force:.2f}; "
-            f"slot {slot + 1} = dial{dial_delta:+.1f}°, force{force_delta:+.2f})"
+            f"[RETRY-DIVERSIFY] Attempt {retry_index + 1}: every candidate already "
+            f"lost on this level — firing ENHSP plan (dial {planned_angle:.1f}°)."
         )
-        return new_angle, new_force
+        return planned_angle, planned_force
+
+    # Dial offsets around a shot that reached the block above the pig. Lower first:
+    # on falling_t02 the wins came from entering the slot's lower half (4 of ~12
+    # lower-half entries won vs 1 of ~60 upper-half). Partial force moves ~3.4° per
+    # release pixel, so it uses 2° steps (1° often maps to the same pixel).
+    # Full force goes further down first: on rolling_t05 (run_20261128_180153, 77 GT
+    # pushes) the pushed block's launch speed rises as the dial drops — median 12-frame
+    # speed 17 px/s at 45°, 21 at 44°, 23 at 43°, 25 at 42° — and both kills were at
+    # 42-43°. The old order (-1, -2, +1, -3, +2) spent retries on 44° and 46° first.
+    _BLOCK_REACH_DIAL_OFFSETS_FULL = (-3.0, -2.0, -4.0, -1.0, +1.0)
+    _BLOCK_REACH_DIAL_OFFSETS_PARTIAL = (-2.0, +2.0, -4.0, +4.0)
+    _BLOCK_REACH_SAME_SHOT_TOL_DEG = 0.5
+
+    def _note_block_reach_for_retry(
+        self, groundtruth_trajectories, groundtruth_objects, bird_key,
+        dial: float, force: float,
+    ) -> None:
+        """After a lost train shot: if the bird hit and moved the block above the
+        pig, remember the first such shot as the retry anchor."""
+        try:
+            reach = classify_block_reach(
+                groundtruth_trajectories or {}, groundtruth_objects or {}, bird_key,
+            )
+        except Exception as exc:
+            print(f"[BLOCK-REACH] classify skipped: {exc}")
+            return
+        if reach is None:
+            print(f"[BLOCK-REACH] dial {dial:.1f}° force {force:.2f}: bird did not move the block above the pig")
+            return
+        print(
+            f"[BLOCK-REACH] dial {dial:.1f}° force {force:.2f}: hit {reach['block']} → "
+            f"{reach['outcome']} (travel {reach['travel']:+.0f}px, drop {reach['drop']:.0f}px, "
+            f"end {reach['end_dx']:+.0f}px from {reach['pig']})"
+        )
+        if getattr(self, "_block_reach_anchor", None) is None:
+            self._block_reach_anchor = (float(dial), float(force), reach["outcome"])
+            print(f"[BLOCK-REACH] anchor set: retries stay near dial {dial:.1f}° force {force:.2f}")
+
+    def _block_reach_retry_shot(self) -> Optional[tuple]:
+        """Next untried (dial, force) near the block-reach anchor, or None."""
+        anchor = getattr(self, "_block_reach_anchor", None)
+        if anchor is None:
+            return None
+        a_dial, a_force, outcome = anchor
+        failed = list(getattr(self, "_level_failed_shots", []) or [])
+        exec_min, exec_max = self._planner_executable_dial_bounds()
+        dial_min = max(exec_min, float(self.min_deg))
+        dial_max = min(exec_max, float(self.max_deg))
+        offsets = (
+            self._BLOCK_REACH_DIAL_OFFSETS_FULL
+            if a_force >= 0.95  # pddl_parser.PARTIAL_FORCE_THRESHOLD
+            else self._BLOCK_REACH_DIAL_OFFSETS_PARTIAL
+        )
+        tol = self._BLOCK_REACH_SAME_SHOT_TOL_DEG
+        for d in offsets:
+            cand = max(dial_min, min(dial_max, a_dial + d))
+            if any(abs(cand - fa) < tol and abs(a_force - ff) < 0.05 for fa, ff in failed):
+                continue
+            print(
+                f"[RETRY-DIVERSIFY] Attempt {int(self._current_level_retry_index) + 1}: "
+                f"block-reach micro step (anchor dial {a_dial:.1f}° force {a_force:.2f}, "
+                f"last push {outcome}) → dial {cand:.1f}° (dial{d:+.0f}°)"
+            )
+            return cand, a_force
+        print("[RETRY-DIVERSIFY] block-reach steps exhausted — normal diversification")
+        return None
+
+    def _block_reach_unsolvable_retry(self) -> Optional[tuple]:
+        """(dial, force) to fire when ENHSP finds no plan on a train retry but an
+        earlier shot on this level already reached the block above the pig.
+
+        Replaces the ballistic fallback there: run_20261125_111905 00033 — after one
+        noisy friction sample ENHSP was unsolvable and the ballistic 38.5°/32° full-
+        force shots missed the slot, while the first shot (57°/0.7) had reached the
+        stone and stuck. Always the dial micro steps of _block_reach_retry_shot at the
+        anchor force: stepping force up at the same dial raises the arc, and in
+        run_20261125_115559 00033 all four +force steps (57/0.8, 55/0.8, 59/0.8,
+        57/0.9) flew over the stone.
+        """
+        if getattr(self, "_block_reach_anchor", None) is None:
+            return None
+        return self._block_reach_retry_shot()
+
+    def _shot_already_failed(self, angle: float, force: float, failed=None) -> bool:
+        """True if (angle, force) matches a shot already lost on this level."""
+        if failed is None:
+            failed = getattr(self, "_level_failed_shots", []) or []
+        tol = self._RETRY_SAME_SHOT_DIAL_TOL_DEG
+        return any(
+            abs(float(angle) - fa) < tol and abs(float(force) - ff) < 0.05
+            for fa, ff in failed
+        )
 
     def _planner_only_gate_would_reject(
         self,
@@ -4596,6 +5244,8 @@ class PDDLAgent(BaselineAgent):
         for delta in self._PRE_SIM_GATE_DIAL_DELTAS:
             cand_angle = max(dial_min, min(dial_max, float(angle) + delta))
             if abs(cand_angle - angle) < 1e-3:
+                continue
+            if self._shot_already_failed(cand_angle, force):
                 continue
             sim = self._simulate_shot(
                 problem_data, cand_angle, world_model_params, force=force,
@@ -5244,6 +5894,15 @@ class PDDLAgent(BaselineAgent):
             if not _acceptable_at_dial(test_angle):
                 return False
         return True
+
+    @staticmethod
+    def _goal_pig_x(problem_data):
+        """x of the goal pig (first pig, as in the PDDL goal), PDDL frame."""
+        if not problem_data:
+            return None
+        pigs = sorted(k for k, v in problem_data.items()
+                      if isinstance(v, dict) and "x_pig" in v)
+        return float(problem_data[pigs[0]]["x_pig"]) if pigs else None
 
     def _aim_model_shadow(self):
         """Learned release-pixel model selected by ``aim_model`` (None for calibrator)."""
@@ -6247,6 +6906,30 @@ class PDDLAgent(BaselineAgent):
             return actions, planner_output
 
         unsolvable = self._enhsp_planner_failed(planner_output)
+        has_blocks = any(k.startswith("block_") for k in problem_data)
+        if unsolvable and has_platforms and has_blocks and BLOCK_FALL_EDGE_MARGIN_FRAC > 0:
+            # Pass A needs pushed blocks to clear the ledge edge by a margin. When no
+            # shot does, fall back to the edge-exact rule (the pre-margin Pass A)
+            # rather than a ballistic fallback: falling_t02 level 00033 has only
+            # zero-margin push plans (snapshots 20261125_095125 / _095321).
+            print(
+                "[PDDL DEBUG] Pass A unsolvable — retrying without the block-fall "
+                "edge margin"
+            )
+            actions, planner_output = self._run_enhsp_planner_single(
+                plan_data,
+                agent_world_model,
+                pessimistic_platform=False,
+                planning_optimistic_slide=False,
+                pass_label="A0: no block-fall edge margin",
+                timeout_sec=pass_a_timeout,
+                sim_problem_data=problem_data,
+                block_fall_margin_frac=0.0,
+            )
+            if actions is not None:
+                return actions, planner_output
+            unsolvable = self._enhsp_planner_failed(planner_output)
+
         if unsolvable and has_platforms:
             print(
                 "[PDDL DEBUG] Pass A unsolvable — retrying with optimistic "
@@ -6264,7 +6947,6 @@ class PDDLAgent(BaselineAgent):
                 return actions, planner_output
             unsolvable = self._enhsp_planner_failed(planner_output)
 
-        has_blocks = any(k.startswith("block_") for k in problem_data)
         if unsolvable and has_platforms and has_blocks and not shelter_applicable:
             print(
                 "[PDDL DEBUG] Pass A2 unsolvable — retrying with rolling corridor "
@@ -6373,8 +7055,12 @@ class PDDLAgent(BaselineAgent):
         pass_label: str,
         timeout_sec: float = None,
         sim_problem_data: dict = None,
+        block_fall_margin_frac: Optional[float] = None,
     ):
-        """Single ENHSP invocation. Called by _run_enhsp_planner for each pass."""
+        """Single ENHSP invocation. Called by _run_enhsp_planner for each pass.
+
+        ``block_fall_margin_frac`` overrides BLOCK_FALL_EDGE_MARGIN_FRAC (None = default).
+        """
         if sim_problem_data is None:
             sim_problem_data = problem_data
         enhsp_timeout = (
@@ -6433,6 +7119,8 @@ class PDDLAgent(BaselineAgent):
             defer_ground_m5=bool(getattr(self, "enhsp_ground_placeholder", False)),
             planning_pessimistic_platform=pessimistic_platform,
             planning_optimistic_slide=planning_optimistic_slide,
+            launch_speed_partial=partial_launch_speed_affine(*self._pull_speed_coefs()),
+            block_fall_margin_frac=block_fall_margin_frac,
         )
         self._last_enhsp_inject_labels = dict(inject_labels)
         ground_model = inject_labels.get("ground", "skipped")
@@ -6468,6 +7156,10 @@ class PDDLAgent(BaselineAgent):
                 '-sp', 'solution.pddl',
                 '-planner', 'sat-hmrp',
                 '-dp', str(ENHSP_DELTA_PLANNING),
+                '-gro', ENHSP_GROUNDING,
+                # -pe: write the events ENHSP expects into solution.pddl (logged as
+                # [ENHSP ROUTE]); parse_solution_to_actions keeps only actions.
+                '-pe',
             ]
             if ENHSP_PLAN_COST_BOUND is not None:
                 enhsp_cmd.extend(['-dl', str(ENHSP_PLAN_COST_BOUND)])
@@ -6506,6 +7198,9 @@ class PDDLAgent(BaselineAgent):
                 enhsp_status = "unsolvable"
             elif os.path.exists('solution.pddl'):
                 enhsp_status = "solved"
+            elif "outofmemoryerror" in planner_output.lower():
+                enhsp_status = "oom"
+                print("[PDDL DEBUG] *** ENHSP ran out of memory (not a search result) ***")
             else:
                 enhsp_status = "no_solution"
             self._log_enhsp_stats(
@@ -6543,6 +7238,13 @@ class PDDLAgent(BaselineAgent):
                 return None, planner_output
 
             print("[PDDL DEBUG] Parsing solution...")
+            try:
+                route_events = parse_solution_events('solution.pddl')
+                self._last_enhsp_route = route_events
+                print(f"[ENHSP ROUTE] pass='{pass_label}' {format_enhsp_route(route_events)}")
+            except Exception as _e:
+                self._last_enhsp_route = []
+                print(f"[ENHSP ROUTE] parse failed: {_e}")
             actions = parse_solution_to_actions(
                 'solution.pddl', planner_max, PDDL_ANGLE_RATE,
                 force_min=ENHSP_FORCE_MIN, force_rate=ENHSP_FORCE_RATE_PER_UNIT,
@@ -6964,6 +7666,18 @@ class PDDLAgent(BaselineAgent):
 
         world_model_params = self._world_model_params(agent_world_model)
 
+        if getattr(self, "pair_split_aim", False):
+            split = self._compute_pair_split_shot(problem_data, sling)
+            if split is not None:
+                s_angle, s_force = split
+                self._last_plan_source = "pair_split_aim"
+                self._last_planner_unsolvable = False
+                self._release_nudge_delta = None  # the seam correction replaces pixel nudges
+                actions = self._build_shot_actions(s_angle, s_force)
+                self._finalize_plan_metadata(problem_data, s_angle, world_model_params, force=s_force)
+                print(f"[PDDL DEBUG] ========== get_action_to_perform() RETURNING: {actions} (pair split) ==========\n")
+                return actions
+
         actions, planner_output = self._run_enhsp_planner(problem_data, agent_world_model)
         
         # Track planner status for CSV reporting
@@ -7007,6 +7721,21 @@ class PDDLAgent(BaselineAgent):
                         "[PDDL DEBUG] Planner failed — fallback grid disabled; "
                         "using block / platform-top or pig ballistic angle"
                     )
+                # A shot on this level already reached the block above the pig:
+                # stay on that route instead of a ballistic shot that skips it.
+                if phase != "test":
+                    anchored = self._block_reach_unsolvable_retry()
+                    if anchored is not None:
+                        r_angle = self._clamp_planner_dial(anchored[0], problem_data)
+                        r_force = float(anchored[1])
+                        self._last_plan_source = "block_reach_retry"
+                        self._block_reach_shot_active = True
+                        actions = self._build_shot_actions(r_angle, r_force)
+                        self._finalize_plan_metadata(
+                            problem_data, r_angle, world_model_params, force=r_force,
+                        )
+                        print(f"[PDDL DEBUG] ========== get_action_to_perform() RETURNING: {actions} ==========\n")
+                        return actions
                 fallback_angle = None
                 if getattr(self, "block_aim_fallback", False):
                     fallback_angle = self._block_ballistic_fallback_angle(
@@ -7022,6 +7751,16 @@ class PDDLAgent(BaselineAgent):
                     )
                     if fallback_angle is not None:
                         self._last_plan_source = "platform_ballistic_fallback"
+                        retry_index = int(getattr(self, "_current_level_retry_index", 0) or 0)
+                        if retry_index > 0:
+                            offsets = self._FALLBACK_RETRY_DIAL_OFFSETS
+                            delta = offsets[(retry_index - 1) % len(offsets)]
+                            print(
+                                f"[PLATFORM FALLBACK] Attempt {retry_index + 1}: "
+                                f"dial {fallback_angle:.1f}° {delta:+.1f}° → "
+                                f"{fallback_angle + delta:.1f}°"
+                            )
+                            fallback_angle = fallback_angle + delta
                 if fallback_angle is None:
                     fallback_angle = self._calculate_fallback_ballistic_angle(
                         pigs_objects, bird_objects, world_model_params, ref_guess, problem_data,
@@ -7080,9 +7819,16 @@ class PDDLAgent(BaselineAgent):
             planned_force = new_force
             self._last_plan_source = "planner_diversified"
 
-        pre_angle, pre_force, pre_div = self._try_pre_sim_gate_diversify(
-            problem_data, world_model_params, angle, planned_force,
-        )
+        # A block-reach micro step is already a real-game-tested route; do not let
+        # the forward sim (which misses the block drop: pig=miss on 147/147 shots in
+        # run_20261122_105245) move it again.
+        block_reach_shot = bool(getattr(self, "_block_reach_shot_active", False))
+        if block_reach_shot:
+            pre_angle, pre_force, pre_div = angle, planned_force, False
+        else:
+            pre_angle, pre_force, pre_div = self._try_pre_sim_gate_diversify(
+                problem_data, world_model_params, angle, planned_force,
+            )
         self._last_pre_sim_diversified = pre_div
         if pre_div:
             actions = self._build_shot_actions(pre_angle, pre_force)
@@ -7096,6 +7842,7 @@ class PDDLAgent(BaselineAgent):
             and not self.disable_forward_sim
             and self._current_level_phase() == "train"
             and getattr(self, "_release_nudge_delta", None) is None
+            and not block_reach_shot
         ):
             try_relaxed = (
                 getattr(self, "_near_miss_active", False)

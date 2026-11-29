@@ -3,12 +3,13 @@
     (:types bird pig block platform external_agent)
     (:predicates (bird_released ?b - bird) (pig_dead ?p - pig) (angle_adjusted) (block_explosive ?bl - block) (pig_killed) (agent_dead ?ea - external_agent) (bird_tapped ?b - bird) (force_locked)
                 (platform_slide_active ?b - bird) (bird_sliding ?b - bird ?pl - platform)
-                (block_slide_active ?bl - block) (block_sliding ?bl - block ?pl - platform)
+                (block_slide_active ?bl - block) (block_sliding ?bl - block ?pl - platform) (block_falling ?bl - block)
                 (platform_chain ?from - platform ?to - platform) (platform_has_next ?pl - platform))
 
     (:functions (x_bird ?b - bird) (y_bird ?b - bird) (v_bird ?b - bird) (vx_bird ?b - bird) (vy_bird ?b - bird)  (m_bird ?b - bird) (bird_id ?b - bird) (bounce_count ?b - bird)
                 (bird_type ?b - bird) ;; BIRD TYPES: RED=0, YELLOW=1, BLACK2, WHITE=3, BLUE=4 ;;
                 (bird_radius ?b - bird)
+                (slide_entry_vx ?b - bird) ; vx_bird just before the last platform landing
                 (bird_block_damage ?b - bird ?bl - block)
                 (mod) (cosine) (sinus)
                 (gravity) (angle_rate) (angle) (angle_rad) (angle_bias) (active_bird) (ground_y_damper)(ground_x_damper) (max_angle) (gravity_factor)  (min_angle)
@@ -22,6 +23,7 @@
                 (platform_top_y_left ?pl - platform) (platform_top_y_right ?pl - platform) (platform_top_y_min ?pl - platform) (platform_top_y_max ?pl - platform)
                 (platform_x_left ?pl - platform) (platform_slope ?pl - platform) (platform_slide_accel ?pl - platform) (platform_line_c ?pl - platform)
                 (x_block ?bl - block) (y_block ?bl - block) (block_width ?bl - block) (block_height ?bl - block) (block_life ?bl - block) (block_mass ?bl - block) (block_stability ?bl - block) (v_block ?bl - block) (vx_block ?bl - block) (vy_block ?bl - block)
+                (block_roof_clearance ?bl - block)
                 (points_score)
                 (x_agent ?ea - external_agent) (y_agent ?ea - external_agent) (agent_height ?ea - external_agent) (agent_width ?ea - external_agent)
                 (vx_agent ?ea - external_agent) (vy_agent ?ea - external_agent) (timing_agent ?ea - external_agent)
@@ -158,11 +160,14 @@
             (assign (vy_bird ?b) 0)
             (increase (x_bird ?b) (* (/ #t 100) (* 1.0 (vx_bird ?b))))
             (increase (vx_bird ?b) (* (/ #t 100) (* (gravity) (platform_slide_accel ?pl))))
-            (decrease (vx_bird ?b) (* (/ #t 100) 0.0000))
+            (decrease (vx_bird ?b) (* (/ #t 100) 18.3824))
             (assign (mod) 0)
         )
     )
 
+    ;; Launch speed. SB |v| saturates at full-force (Mode-B 90 px) pull → v_bird.
+    ;; Partial force uses a short pull (19 px × force) where |v| is affine in the pull
+    ;; length, not v_bird × force: (+ (* 187.6748 (v_bird_multiplier)) 7.6920) = K·mult + C (learned).
     (:action pa-twang
         :parameters (?b - bird)
         :precondition (and
@@ -170,16 +175,37 @@
             (not (bird_released ?b))
             (not (angle_adjusted))
             (force_locked)
+            (>= (v_bird_multiplier) 0.950)
         )
         :effect (and
-            (assign (vx_bird ?b) (* (* (v_bird ?b) (v_bird_multiplier)) (cosine) ) )
-            (assign (vy_bird ?b) (* (* (v_bird ?b) (v_bird_multiplier)) (sinus) ) )
+            (assign (vx_bird ?b) (* (v_bird ?b) (cosine) ) )
+            (assign (vy_bird ?b) (* (v_bird ?b) (sinus) ) )
             (decrease (x_bird ?b) (* 16 (cosine))) ;; define this values
             (decrease (y_bird ?b) (* 12 (sinus))) ;; define this values
 
             (bird_released ?b)
             (angle_adjusted)
             ;(decrease (points_score) 10000)
+        )
+    )
+
+    (:action pa-twang-partial
+        :parameters (?b - bird)
+        :precondition (and
+            (= (active_bird) (bird_id ?b))
+            (not (bird_released ?b))
+            (not (angle_adjusted))
+            (force_locked)
+            (< (v_bird_multiplier) 0.950)
+        )
+        :effect (and
+            (assign (vx_bird ?b) (* (+ (* 187.6748 (v_bird_multiplier)) 7.6920) (cosine) ) )
+            (assign (vy_bird ?b) (* (+ (* 187.6748 (v_bird_multiplier)) 7.6920) (sinus) ) )
+            (decrease (x_bird ?b) (* 16 (cosine)))
+            (decrease (y_bird ?b) (* 12 (sinus)))
+
+            (bird_released ?b)
+            (angle_adjusted)
         )
     )
 
@@ -194,10 +220,11 @@
 
         )
         :effect (and
-            (assign (x_bird ?b) (+ -7.1885 (+ (* 1.0000 (x_bird ?b)) (+ (* 0.0082 (y_bird ?b)) (+ (* 0.1180 (vx_bird ?b)) (* 0.0564 (vy_bird ?b)))))))
-            (assign (y_bird ?b) (+ 365.4970 (+ (* -0.0031 (y_bird ?b)) (+ (* -0.0420 (vx_bird ?b)) (* -0.0242 (vy_bird ?b))))))
-            (assign (vx_bird ?b) (* 1.0000 (vx_bird ?b)))
-            (assign (vy_bird ?b) (+ -52.4565 (+ (* -0.0156 (y_bird ?b)) (+ (* 0.1900 (vx_bird ?b)) (* -0.6210 (vy_bird ?b))))))
+            (assign (y_bird ?b) (+ 360.0 (* (bird_radius ?b) 0.35)))
+            (assign (vx_bird ?b) (* (vx_bird ?b) 0.35))
+            (assign (vy_bird ?b) (* (vy_bird ?b) 0.5))
+            (assign (v_bird ?b) (* (vx_bird ?b) 0.35))
+            (increase (x_bird ?b) (* (vx_bird ?b) 0.65))
             (assign (mod) 2)
         )
     )
@@ -301,16 +328,33 @@
             (>= (+ (y_bird ?b) (bird_radius ?b)) (- (y_block ?bl) (/ (block_height ?bl) 2) ) )
             (<= (- (y_bird ?b) (bird_radius ?b)) (+ (y_block ?bl) (/ (block_height ?bl) 2) ) )
             (> (block_life ?bl) 0)
+            ; Side hit only: bird centre inside the block's height (>= 1 radius below its top)
+            ; and moving into its left face. Top / corner contacts are collision_block_graze.
+            (> (vx_bird ?b) 0)
+            (< (x_bird ?b) (x_block ?bl))
+            (<= (y_bird ?b) (- (+ (y_block ?bl) (/ (block_height ?bl) 2)) (bird_radius ?b)))
+            ; Lower bound: centre at/above the block bottom. A bird sliding on a ledge rides
+            ; 0.35r over the platform line; vision often puts a resting block 1-2px above
+            ; that line, so allow 0.5r under the bottom while sliding (rolling t05
+            ; run_20261128_130158: 16/107 levels had the slide line 0.1-0.6px under the
+            ; block and every slide-push was a graze -> no plan).
+            (or (>= (y_bird ?b) (- (y_block ?bl) (/ (block_height ?bl) 2)))
+                (and (platform_slide_active ?b)
+                     (>= (y_bird ?b) (- (- (y_block ?bl) (/ (block_height ?bl) 2)) (* (bird_radius ?b) 0.5)))))
             ; Bird has enough velocity to push the block (velocity >= stability threshold)
             (>= (v_bird ?b) (block_stability ?bl))
+            ; not a fast ledge-slide into a wedged block (that is block_shatter_slide_hit)
+            (or (not (platform_slide_active ?b))
+                (> (block_roof_clearance ?bl) 7.0000)
+                (< (slide_entry_vx ?b) 125.0000))
             ; Bird can't break through (life check fails) - bounces instead
             (> (* (block_life ?bl) (block_life ?bl) ) ( * ( + ( * (vx_bird ?b) (vx_bird ?b) ) (	* (vy_bird ?b) (vy_bird ?b) ) ) ( * (bird_block_damage ?b ?bl) (bird_block_damage ?b ?bl) ) ) )
         )
         :effect (and
             ; Bird bounces off; block gets the learned push ratio of the bird's velocity
-            (assign (vx_block ?bl) (* 0.1800 (vx_bird ?b)))
-            (assign (vy_block ?bl) (* 0.1800 (vy_bird ?b)))
-            (assign (v_block ?bl) (* 0.1800 (v_bird ?b)))
+            (assign (vx_block ?bl) (* 0.1072 (vx_bird ?b)))
+            (assign (vy_block ?bl) (* 0.1072 (vy_bird ?b)))
+            (assign (v_block ?bl) (* 0.1072 (v_bird ?b)))
             ; Bird stops after bounce
             (assign (v_bird ?b) 0)
             (assign (vx_bird ?b) 0)
@@ -330,13 +374,92 @@
             (>= (+ (y_bird ?b) (bird_radius ?b)) (- (y_block ?bl) (/ (block_height ?bl) 2) ) )
             (<= (- (y_bird ?b) (bird_radius ?b)) (+ (y_block ?bl) (/ (block_height ?bl) 2) ) )
             (> (block_life ?bl) 0)
+            ; Side hit only (see collision_block_bounce_off).
+            (> (vx_bird ?b) 0)
+            (< (x_bird ?b) (x_block ?bl))
+            (<= (y_bird ?b) (- (+ (y_block ?bl) (/ (block_height ?bl) 2)) (bird_radius ?b)))
+            ; Lower bound: centre at/above the block bottom. A bird sliding on a ledge rides
+            ; 0.35r over the platform line; vision often puts a resting block 1-2px above
+            ; that line, so allow 0.5r under the bottom while sliding (rolling t05
+            ; run_20261128_130158: 16/107 levels had the slide line 0.1-0.6px under the
+            ; block and every slide-push was a graze -> no plan).
+            (or (>= (y_bird ?b) (- (y_block ?bl) (/ (block_height ?bl) 2)))
+                (and (platform_slide_active ?b)
+                     (>= (y_bird ?b) (- (- (y_block ?bl) (/ (block_height ?bl) 2)) (* (bird_radius ?b) 0.5)))))
+            ; not a fast ledge-slide into a wedged block (that is block_shatter_slide_hit)
+            (or (not (platform_slide_active ?b))
+                (> (block_roof_clearance ?bl) 7.0000)
+                (< (slide_entry_vx ?b) 125.0000))
             (<= (* (block_life ?bl) (block_life ?bl) ) ( * ( + ( * (vx_bird ?b) (vx_bird ?b) ) (	* (vy_bird ?b) (vy_bird ?b) ) ) ( * (bird_block_damage ?b ?bl) (bird_block_damage ?b ?bl) ) ) ) )
         :effect (and
             ; Bird breaks through block; block gets the learned push ratio of the bird's velocity
-            (assign (vx_block ?bl) (* 0.1800 (vx_bird ?b)))
-            (assign (vy_block ?bl) (* 0.1800 (vy_bird ?b)))
-            (assign (v_block ?bl) (* 0.1800 (v_bird ?b)))
+            (assign (vx_block ?bl) (* 0.1072 (vx_bird ?b)))
+            (assign (vy_block ?bl) (* 0.1072 (vy_bird ?b)))
+            (assign (v_block ?bl) (* 0.1072 (v_bird ?b)))
             ; Bird stops after collision
+            (assign (bounce_count ?b) 3)
+        )
+    )
+
+    ; A bird that lands on the ledge and slides into a wedged block (block_roof_clearance
+    ; <= 7.0000) is judged by its speed before the landing, not the
+    ; slid-down speed. falling_t02 run_20261125_115559: ENHSP routed nearly every plan
+    ; through collision_platform(bird, ledge) so the slide slowed the bird under the
+    ; shatter threshold, but in GT the bird never touches the ledge before the stone
+    ; (0 frames) and hits it at 117-167 px/s -> 13 stones destroyed, 0 wins. Fast entry:
+    ; the stone is destroyed, the bird stops (same outcome as block_shatter_wedged).
+    (:event block_shatter_slide_hit
+        :parameters (?b - bird ?bl - block)
+        :precondition (and
+            (= (active_bird) (bird_id ?b))
+            (platform_slide_active ?b)
+            (> (block_life ?bl) 0)
+            (> (vx_bird ?b) 0)
+            (<= (block_roof_clearance ?bl) 7.0000)
+            (>= (slide_entry_vx ?b) 125.0000)
+            (>= (+ (x_bird ?b) (bird_radius ?b)) (- (x_block ?bl) (/ (block_width ?bl) 2) ) )
+            (<= (- (x_bird ?b) (bird_radius ?b)) (+ (x_block ?bl) (/ (block_width ?bl) 2) ) )
+            (>= (+ (y_bird ?b) (bird_radius ?b)) (- (y_block ?bl) (/ (block_height ?bl) 2) ) )
+            (<= (- (y_bird ?b) (bird_radius ?b)) (+ (y_block ?bl) (/ (block_height ?bl) 2) ) )
+            (< (x_bird ?b) (x_block ?bl))
+        )
+        :effect (and
+            (assign (block_life ?bl) 0)
+            (assign (v_bird ?b) 0)
+            (assign (vx_bird ?b) 0)
+            (assign (vy_bird ?b) 0)
+            (assign (bounce_count ?b) 3)
+        )
+    )
+
+    ; Any other bird-block contact (top, top-corner graze, from below or behind): the bird
+    ; stops, the block does not move. In the game a bird skimming a block's top corner
+    ; does not push it — falling t01/t02 (run_20261121_233607, run_20261122_101200):
+    ; plans touching the top 0.1-4 px lost, the bird went over the block or into the lid.
+    (:event collision_block_graze
+        :parameters (?b - bird ?bl - block)
+        :precondition (and
+            (= (active_bird) (bird_id ?b))
+            (> (v_bird ?b) 0)
+            (>= (+ (x_bird ?b) (bird_radius ?b)) (- (x_block ?bl) (/ (block_width ?bl) 2) ) )
+            (<= (- (x_bird ?b) (bird_radius ?b)) (+ (x_block ?bl) (/ (block_width ?bl) 2) ) )
+            (>= (+ (y_bird ?b) (bird_radius ?b)) (- (y_block ?bl) (/ (block_height ?bl) 2) ) )
+            (<= (- (y_bird ?b) (bird_radius ?b)) (+ (y_block ?bl) (/ (block_height ?bl) 2) ) )
+            (> (block_life ?bl) 0)
+            (or
+                (<= (vx_bird ?b) 0)
+                (>= (x_bird ?b) (x_block ?bl))
+                (> (y_bird ?b) (- (+ (y_block ?bl) (/ (block_height ?bl) 2)) (bird_radius ?b)))
+                ; from below (a sliding bird gets the same 0.5r tolerance as collision_block)
+                (and (< (y_bird ?b) (- (y_block ?bl) (/ (block_height ?bl) 2)))
+                     (or (not (platform_slide_active ?b))
+                         (< (y_bird ?b) (- (- (y_block ?bl) (/ (block_height ?bl) 2)) (* (bird_radius ?b) 0.5)))))
+            )
+        )
+        :effect (and
+            (assign (v_bird ?b) 0)
+            (assign (vx_bird ?b) 0)
+            (assign (vy_bird ?b) 0)
             (assign (bounce_count ?b) 3)
         )
     )
@@ -465,9 +588,12 @@
             (> (y_bird ?b) (+ (+ (platform_line_c ?pl) (* (platform_slope ?pl) (x_bird ?b))) (* (bird_radius ?b) 0.35)))
         )
         :effect (and
+            ; pre-landing speed (effects read the pre-event state): block_shatter_slide_hit
+            ; judges a wedged-block hit by it, not by the slid-down speed
+            (assign (slide_entry_vx ?b) (vx_bird ?b))
             (assign (y_bird ?b) (+ (+ (platform_line_c ?pl) (* (platform_slope ?pl) (x_bird ?b))) (* (bird_radius ?b) 0.35)))
-            (assign (vx_bird ?b) (* 1.0000 (vx_bird ?b)))
-            (assign (v_bird ?b) (* 1.0000 (vx_bird ?b)))
+            (assign (vx_bird ?b) (* 0.6000 (vx_bird ?b)))
+            (assign (v_bird ?b) (* 0.6000 (vx_bird ?b)))
             (assign (vy_bird ?b) 0)
             (platform_slide_active ?b)
             (bird_sliding ?b ?pl)
@@ -500,15 +626,18 @@
             (< (y_bird ?b) (+ (+ (platform_line_c ?pl) (* (platform_slope ?pl) (x_bird ?b))) (* (bird_radius ?b) 2.0)))
             (or
                 ; left face: left of the platform, moving right, and not descending
-                ; through the landing window (that is collision_platform)
+                ; through the landing window (that is collision_platform). Extends 1r past the
+                ; edge: a bird crossing the edge just inside the window and dropping just under
+                ; it one step later matched neither event and flew through the corner
+                ; (falling t02 00054: along the seam between a wall bottom and a floor top).
                 (and
-                    (< (x_bird ?b) (- (x_platform ?pl) (/ (platform_width ?pl) 2)))
+                    (< (x_bird ?b) (+ (- (x_platform ?pl) (/ (platform_width ?pl) 2)) (bird_radius ?b)))
                     (> (vx_bird ?b) 0)
                     (or (>= (vy_bird ?b) 0)
                         (<= (y_bird ?b) (+ (+ (platform_line_c ?pl) (* (platform_slope ?pl) (x_bird ?b))) (* (bird_radius ?b) 0.35)))))
                 ; right face: mirror of the left face
                 (and
-                    (> (x_bird ?b) (+ (x_platform ?pl) (/ (platform_width ?pl) 2)))
+                    (> (x_bird ?b) (- (+ (x_platform ?pl) (/ (platform_width ?pl) 2)) (bird_radius ?b)))
                     (< (vx_bird ?b) 0)
                     (or (>= (vy_bird ?b) 0)
                         (<= (y_bird ?b) (+ (+ (platform_line_c ?pl) (* (platform_slope ?pl) (x_bird ?b))) (* (bird_radius ?b) 0.35)))))
@@ -544,6 +673,34 @@
 
     ; Bird stopped by friction: it rests on the platform and the shot ends
     ; (slide flags stay set so the flying process does not drop it through).
+    ; A sliding bird runs into the left face of another platform that rises above its
+    ; slide line (a wall): it stops. collision_platform_face only covers flying birds,
+    ; so without this a bird landing on a floor's corner slid through the wall
+    ; (falling_t01: floor 1px left of the pig box wall -> fake "slide into pig" plans).
+    (:event platform_slide_wall_stop
+        :parameters (?b - bird ?from - platform ?pl - platform)
+        :precondition (and
+            (platform_slide_active ?b)
+            (bird_sliding ?b ?from)
+            (not (bird_sliding ?b ?pl))
+            (not (platform_chain ?from ?pl))   ; a chained platform is a hand-off, not a wall
+            (> (vx_bird ?b) 0)
+            (< (bounce_count ?b) 3)
+            ; bird overlaps the wall's x-span (it can land already inside it: the flying
+            ; face rule's soft bottom lets it slip under the wall's lowest 4px)
+            (<= (x_bird ?b) (+ (x_platform ?pl) (/ (platform_width ?pl) 2)))
+            (>= (+ (x_bird ?b) (bird_radius ?b)) (- (x_platform ?pl) (/ (platform_width ?pl) 2)))
+            ; the wall's top is above the bird and its bottom below the bird's top
+            (> (platform_top_y_min ?pl) (y_bird ?b))
+            (< (- (y_platform ?pl) (/ (platform_height ?pl) 2)) (+ (y_bird ?b) (bird_radius ?b)))
+        )
+        :effect (and
+            (assign (vx_bird ?b) 0)
+            (assign (v_bird ?b) 0)
+            (assign (bounce_count ?b) 3)
+        )
+    )
+
     (:event platform_slide_stop
         :parameters (?b - bird ?pl - platform)
         :precondition (and
@@ -589,6 +746,9 @@
         :parameters (?bl - block ?pl - platform)
         :precondition (and
             (not (block_slide_active ?bl))
+            ; a falling block lands via block_fall_land_platform (this one would snap it
+            ; back onto the platform it just left and re-trigger block_fall_start)
+            (not (block_falling ?bl))
             (> (block_life ?bl) 0)
             (> (v_block ?bl) 0)
             ; X overlap check
@@ -625,7 +785,7 @@
             (assign (vy_block ?bl) 0)
             (increase (x_block ?bl) (* (/ #t 100) (* 1.0 (vx_block ?bl))))
             (increase (vx_block ?bl) (* (/ #t 100) (* (gravity) (platform_slide_accel ?pl))))
-            (decrease (vx_block ?bl) (* (/ #t 100) 0.0000))
+            (decrease (vx_block ?bl) (* (/ #t 100) 25.6852))
             (assign (v_block ?bl) (vx_block ?bl))
             (assign (mod) 0)
         )
@@ -669,6 +829,138 @@
         :effect (and
             (not (block_slide_active ?bl))
             (not (block_sliding ?bl ?pl))
+        )
+    )
+
+    ;; ---- Block free fall (GT check: events/block_fall.py, scripts/verify_block_falls.py) ----
+    ;; A rolling block whose centre passes the edge of its platform, with no chained
+    ;; platform to hand off to, is moving and unsupported: it falls with vx kept and
+    ;; vy under gravity until it lands on a platform (hand-off: rolls on), hits a
+    ;; platform side face (vx killed), or reaches the ground. Pigs it meets on the way
+    ;; are handled by collision_block_pig_kill (needs v_block > 10).
+
+    ; Wedged block shatters. A block with little headroom under a platform
+    ; (block_roof_clearance = roof bottom - block top, from the problem file) that is
+    ; pushed hard grinds against roof and ledge; Science Birds deals damage on every
+    ; fresh contact (ABGameObject.OnCollisionEnter2D: relSpeed * mass * 11.22 * 0.5 -
+    ; defense) and the stone is removed ~0.5 s after the hit at the ledge edge, before
+    ; it can tip. The bird itself does no damage to stone (9 u/s * 0.091 * 11.22 < 15).
+    ; falling_t02, 401 bird-stone contacts: bird vx >= 125 px/s at contact -> 92/239
+    ; destroyed, 1 win; < 117 px/s -> 12/112 destroyed, 13 wins. Speed threshold is
+    ; injected in block units (push_ratio * 125) since the push sets
+    ; vx_block = push_ratio * vx_bird. The block is gone: no roll, no fall, no kill.
+    (:event block_shatter_wedged
+        :parameters (?bl - block)
+        :precondition (and
+            (block_slide_active ?bl)
+            (> (block_life ?bl) 0)
+            (<= (block_roof_clearance ?bl) 7.0000)
+            (>= (vx_block ?bl) 13.4037)
+        )
+        :effect (and
+            (assign (block_life ?bl) 0)
+            (not (block_slide_active ?bl))
+            (assign (v_block ?bl) 0)
+            (assign (vx_block ?bl) 0)
+            (assign (vy_block ?bl) 0)
+        )
+    )
+
+    ; Trigger: block moving (rolling, vx > 0) and not supported (centre past the
+    ; platform's right edge by a safety margin of 0.2500 × block
+    ; width, no platform_chain successor). The margin keeps ENHSP off zero-margin
+    ; pushes: falling_t02 (run_20261125_095111) plans cleared the edge by 0.5 px in
+    ; the domain while the stone stopped ~1.5 px short in the game. Keep the factor
+    ; < 0.5 so this fires before block_platform_roll_end (left edge past the edge).
+    (:event block_fall_start
+        :parameters (?bl - block ?pl - platform)
+        :precondition (and
+            (block_slide_active ?bl)
+            (block_sliding ?bl ?pl)
+            (not (block_falling ?bl))
+            (not (platform_has_next ?pl))
+            (> (block_life ?bl) 0)
+            (> (vx_block ?bl) 0)
+            (> (x_block ?bl) (+ (+ (x_platform ?pl) (/ (platform_width ?pl) 2)) (* 0.2500 (block_width ?bl))))
+        )
+        :effect (and
+            (not (block_slide_active ?bl))
+            (not (block_sliding ?bl ?pl))
+            (block_falling ?bl)
+            (assign (vy_block ?bl) 0)
+            (assign (v_block ?bl) (vx_block ?bl))
+        )
+    )
+
+    ; vx constant, vy decreases with gravity. v_block = vx - vy (> 0 while falling;
+    ; a linear speed proxy, PDDL has no sqrt) so collision_block_pig_kill sees speed.
+    (:process block_falling
+        :parameters (?bl - block)
+        :precondition (and
+            (block_falling ?bl)
+            (> (block_life ?bl) 0)
+        )
+        :effect (and
+            (increase (x_block ?bl) (* (/ #t 100) (* 1.0 (vx_block ?bl))))
+            (increase (y_block ?bl) (* (/ #t 100) (* 1.0 (vy_block ?bl))))
+            (decrease (vy_block ?bl) (* (/ #t 100) (* 1.0 (gravity))))
+            (assign (v_block ?bl) (- (vx_block ?bl) (vy_block ?bl)))
+            (assign (mod) 0)
+        )
+    )
+
+    ; Hand-off: lands on a platform top (centre over the platform, bottom just crossed
+    ; its top line) and rolls on with its vx (block_platform_roll_end stops it if vx <= 0).
+    (:event block_fall_land_platform
+        :parameters (?bl - block ?pl - platform)
+        :precondition (and
+            (block_falling ?bl)
+            (< (vy_block ?bl) 0)
+            (>= (x_block ?bl) (- (x_platform ?pl) (/ (platform_width ?pl) 2)))
+            (<= (x_block ?bl) (+ (x_platform ?pl) (/ (platform_width ?pl) 2)))
+            (<= (- (y_block ?bl) (/ (block_height ?bl) 2)) (+ (platform_line_c ?pl) (* (platform_slope ?pl) (x_block ?bl))))
+            (>= (- (y_block ?bl) (/ (block_height ?bl) 2)) (- (+ (platform_line_c ?pl) (* (platform_slope ?pl) (x_block ?bl))) (platform_height ?pl)))
+        )
+        :effect (and
+            (not (block_falling ?bl))
+            (assign (y_block ?bl) (+ (+ (platform_line_c ?pl) (* (platform_slope ?pl) (x_block ?bl))) (/ (block_height ?bl) 2)))
+            (assign (vy_block ?bl) 0)
+            (assign (v_block ?bl) (vx_block ?bl))
+            (block_slide_active ?bl)
+            (block_sliding ?bl ?pl)
+        )
+    )
+
+    ; Falling block meets a platform's left side face (below its top): vx is killed,
+    ; the block keeps falling straight down along the face.
+    (:event block_fall_hit_platform_face
+        :parameters (?bl - block ?pl - platform)
+        :precondition (and
+            (block_falling ?bl)
+            (> (vx_block ?bl) 0)
+            (< (x_block ?bl) (- (x_platform ?pl) (/ (platform_width ?pl) 2)))
+            (>= (+ (x_block ?bl) (/ (block_width ?bl) 2)) (- (x_platform ?pl) (/ (platform_width ?pl) 2)))
+            (< (- (y_block ?bl) (/ (block_height ?bl) 2)) (platform_top_y_min ?pl))
+            (> (+ (y_block ?bl) (/ (block_height ?bl) 2)) (- (y_platform ?pl) (/ (platform_height ?pl) 2)))
+        )
+        :effect (and
+            (assign (vx_block ?bl) 0)
+            (assign (x_block ?bl) (- (- (x_platform ?pl) (/ (platform_width ?pl) 2)) (/ (block_width ?bl) 2)))
+        )
+    )
+
+    (:event block_fall_land_ground
+        :parameters (?bl - block)
+        :precondition (and
+            (block_falling ?bl)
+            (<= (- (y_block ?bl) (/ (block_height ?bl) 2)) 360.0)
+        )
+        :effect (and
+            (not (block_falling ?bl))
+            (assign (y_block ?bl) (+ 360.0 (/ (block_height ?bl) 2)))
+            (assign (vx_block ?bl) 0)
+            (assign (vy_block ?bl) 0)
+            (assign (v_block ?bl) 0)
         )
     )
 

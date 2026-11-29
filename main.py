@@ -33,6 +33,9 @@ class AgentThread(threading.Thread):
                  platform_aim_override: bool = False,
                  block_aim_override: bool = False,
                  block_aim_fallback: bool = False,
+                 pair_split_aim: bool = False,
+                 squarehole_aim_override: bool = False,
+                 squarehole_shots: str = None,
                  planner_roll_block_only: bool = False,  # Disabled - use full problem with pig
                  disable_sim_override: bool = True,
                  planner_only: bool = True,
@@ -119,6 +122,9 @@ class AgentThread(threading.Thread):
         self.platform_aim_override = platform_aim_override
         self.block_aim_override = block_aim_override
         self.block_aim_fallback = block_aim_fallback
+        self.pair_split_aim = pair_split_aim
+        self.squarehole_aim_override = squarehole_aim_override
+        self.squarehole_shots = squarehole_shots
         self.planner_roll_block_only = planner_roll_block_only
         self.disable_sim_override = disable_sim_override
         self.planner_only = planner_only
@@ -186,6 +192,9 @@ class AgentThread(threading.Thread):
             platform_aim_override=self.platform_aim_override,
             block_aim_override=self.block_aim_override,
             block_aim_fallback=self.block_aim_fallback,
+            pair_split_aim=self.pair_split_aim,
+            squarehole_aim_override=self.squarehole_aim_override,
+            squarehole_shots=self.squarehole_shots,
             planner_roll_block_only=self.planner_roll_block_only,
             disable_sim_override=self.disable_sim_override,
             planner_only=self.planner_only,
@@ -237,6 +246,9 @@ def main(agent_configs,
          platform_aim_override: bool = False,
          block_aim_override: bool = False,
          block_aim_fallback: bool = False,
+         pair_split_aim: bool = False,
+         squarehole_aim_override: bool = False,
+         squarehole_shots: str = None,
          planner_roll_block_only: bool = False,  # Disabled - use full problem with pig
          disable_sim_override: bool = True,
          planner_only: bool = True,
@@ -327,6 +339,9 @@ def main(agent_configs,
             platform_aim_override=platform_aim_override,
             block_aim_override=block_aim_override,
             block_aim_fallback=block_aim_fallback,
+            pair_split_aim=pair_split_aim,
+            squarehole_aim_override=squarehole_aim_override,
+            squarehole_shots=squarehole_shots,
             planner_roll_block_only=planner_roll_block_only,
             disable_sim_override=disable_sim_override,
             planner_only=planner_only,
@@ -539,6 +554,16 @@ Examples:
                         action="store_false",
                         help="(default) Use ENHSP planner instead of block-aim FF")
 
+    parser.set_defaults(squarehole_aim_override=False)
+    parser.add_argument("--squarehole-aim-override", dest="squarehole_aim_override",
+                        action="store_true",
+                        help="FF (falling t02 / Phy-Q 2_2_2): skip ENHSP; every shot aims ballistically "
+                             "at the stone SquareHole block center; per-attempt force/arc from --squarehole-shots")
+    parser.add_argument("--squarehole-shots", dest="squarehole_shots", type=str, default=None,
+                        help="Squarehole FF per-attempt schedule, comma list of force:arc "
+                             "(arc=low|high). Attempt k uses entry k mod len. "
+                             "Default: 1.0:low,0.8:low,0.6:low,1.0:high,0.8:high")
+
     parser.set_defaults(block_aim_fallback=False)
     parser.add_argument("--block-aim-fallback", dest="block_aim_fallback",
                         action="store_true",
@@ -546,6 +571,12 @@ Examples:
     parser.add_argument("--no-block-aim-fallback", dest="block_aim_fallback",
                         action="store_false",
                         help="(default) Skip the block-aim fallback; use platform-top / pig ballistic fallback")
+
+    parser.set_defaults(pair_split_aim=False)
+    parser.add_argument("--pair-split-aim", dest="pair_split_aim", action="store_true",
+                        help="When two touching ball-like blocks sit above a pig (falling t08), skip ENHSP and "
+                             "aim at the seam between them so they split apart (plan source pair_split_aim). "
+                             "Corrects the aim from each shot's measured miss.")
 
     parser.set_defaults(planner_roll_block_only=False)  # Disabled - use full problem with pig
     parser.add_argument("--planner-roll-block-only", dest="planner_roll_block_only",
@@ -755,6 +786,9 @@ Examples:
         platform_aim_override=args.platform_aim_override,
         block_aim_override=args.block_aim_override,
         block_aim_fallback=args.block_aim_fallback,
+        pair_split_aim=args.pair_split_aim,
+        squarehole_aim_override=args.squarehole_aim_override,
+        squarehole_shots=args.squarehole_shots,
         planner_roll_block_only=args.planner_roll_block_only,
         disable_sim_override=args.disable_sim_override,
         planner_only=args.planner_only,

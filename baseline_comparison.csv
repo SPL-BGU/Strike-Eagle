@@ -139,3 +139,53 @@ rolling,6,D-DDQN-Image,0.067
 rolling,6,Relational-Symbolic,0.317
 rolling,6,Relational-Image,0.167
 rolling,6,Random Agent,0.085
+falling,1,Human,0.979
+falling,1,Pig Shooter,0.000
+falling,1,Datalab,0.000
+falling,1,Eagle’s Wing,0.045
+falling,1,Bambirds,0.270
+falling,1,D-DDQN-Symbolic,0.025
+falling,1,D-DDQN-Image,0.025
+falling,1,Relational-Symbolic,0.000
+falling,1,Relational-Image,0.025
+falling,1,Random Agent,0.019
+falling,2,Human,0.979
+falling,2,Pig Shooter,0.000
+falling,2,Datalab,0.000
+falling,2,Eagle’s Wing,0.045
+falling,2,Bambirds,0.270
+falling,2,D-DDQN-Symbolic,0.025
+falling,2,D-DDQN-Image,0.025
+falling,2,Relational-Symbolic,0.000
+falling,2,Relational-Image,0.025
+falling,2,Random Agent,0.019
+falling,3,Human,0.979
+falling,3,Pig Shooter,0.000
+falling,3,Datalab,0.000
+falling,3,Eagle’s Wing,0.045
+falling,3,Bambirds,0.270
+falling,3,D-DDQN-Symbolic,0.025
+falling,3,D-DDQN-Image,0.025
+falling,3,Relational-Symbolic,0.000
+falling,3,Relational-Image,0.025
+falling,3,Random Agent,0.019
+falling,6,Human,0.979
+falling,6,Pig Shooter,0.000
+falling,6,Datalab,0.000
+falling,6,Eagle’s Wing,0.045
+falling,6,Bambirds,0.270
+falling,6,D-DDQN-Symbolic,0.025
+falling,6,D-DDQN-Image,0.025
+falling,6,Relational-Symbolic,0.000
+falling,6,Relational-Image,0.025
+falling,6,Random Agent,0.019
+falling,8,Human,0.979
+falling,8,Pig Shooter,0.000
+falling,8,Datalab,0.000
+falling,8,Eagle’s Wing,0.045
+falling,8,Bambirds,0.270
+falling,8,D-DDQN-Symbolic,0.025
+falling,8,D-DDQN-Image,0.025
+falling,8,Relational-Symbolic,0.000
+falling,8,Relational-Image,0.025
+falling,8,Random Agent,0.019

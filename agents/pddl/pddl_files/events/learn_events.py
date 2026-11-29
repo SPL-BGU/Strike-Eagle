@@ -2121,10 +2121,16 @@ def resolve_block_impulse_masses(
     problem_data: dict = None,
 ) -> tuple:
     """
-    PDDL problem masses when available; else same bbox×coef estimates as pddl_objects.
+    Block mass from the block's own GT record (bbox×coef, same as pddl_objects); the
+    PDDL problem position match is only a fallback. block_x/y are GT-frame coords while
+    problem_data is PDDL-frame, so nearest-by-position picked the wrong block (t05:
+    the pushed circle got the ground RectFat's mass).
     """
     bird_mass = None
     block_mass = None
+    gw, gh = _gt_width_height((groundtruth_objects or {}).get(block_gt_name))
+    if gw is not None:
+        block_mass = gw * gh * _BLOCK_IMPULSE_MASS_COEF
     if problem_data:
         for _k, v in problem_data.items():
             if _k.startswith("bird_") and isinstance(v, dict) and "m_bird" in v:
@@ -2134,7 +2140,7 @@ def resolve_block_impulse_masses(
         for _k, v in problem_data.items():
             if not _k.startswith("block_") or not isinstance(v, dict):
                 continue
-            if "block_mass" not in v:
+            if "block_mass" not in v or gw is not None:
                 continue
             dx = float(v["x_block"]) - float(block_x)
             dy = float(v["y_block"]) - float(block_y)
@@ -2173,7 +2179,8 @@ def resolve_block_impulse_sizes(
 ) -> tuple:
     """
     Block W×H and bird collision radius (GT min(w,h)/2, same as block_collision_at_frame).
-    PDDL problem sizes override block dims when matched by position.
+    Block dims come from the block's own GT record; the PDDL problem position match is
+    only a fallback when GT has none (GT-frame vs PDDL-frame coords — see masses above).
     """
     block_w = block_h = bird_radius = None
     props = (groundtruth_objects or {}).get(block_gt_name)
@@ -2190,7 +2197,7 @@ def resolve_block_impulse_sizes(
         for _k, v in problem_data.items():
             if not _k.startswith("block_") or not isinstance(v, dict):
                 continue
-            if "block_width" not in v or "block_height" not in v:
+            if "block_width" not in v or "block_height" not in v or gw is not None:
                 continue
             dx = float(v["x_block"]) - float(block_x)
             dy = float(v["y_block"]) - float(block_y)
@@ -2488,6 +2495,100 @@ def log_block_impulse_velocity_compare(lr_by_variant: dict, n: int):
     #         else:
     #             chunk.append(f"{variant}=—")
     #     print(f"[BLOCK IMPULSE LR COMPARE]   {var_name}: " + " ".join(chunk))
+
+
+# Pushed-block roll fit. The old learn watched the block for 10 frames (0.2 s) after
+# contact; in run_20261108_115642 101/130 pushed circles were still moving then, so
+# the push ratio was underestimated and the block never got a friction of its own
+# (the domain reused the bird's slide friction).
+BLOCK_ROLL_FRAME_DT = 0.02
+BLOCK_ROLL_REST_FRAMES = 8      # block counts as stopped once x stays within tol this long
+BLOCK_ROLL_REST_TOL_PX = 1.0
+BLOCK_ROLL_FLAT_DY_PX = 4.0     # leaving the surface (falling off the platform) ends the track
+BLOCK_ROLL_MIN_FIT_FRAMES = 6
+
+
+def fit_block_roll_track(xs, ys, contact_idx: int, stop_idx: int = None,
+                         frame_dt: float = BLOCK_ROLL_FRAME_DT):
+    """
+    Fit a pushed block's roll from its whole track, contact → rest.
+
+    Model (same as the domain): the push gives the block v0, then it decelerates at a
+    constant rate until it stops. From travel D over time T to rest:
+    v0 = 2D/T, decel = v0/T — the domain then reproduces both D and T.
+    If the track ends before the block stops (pig hit, fell off, recording end) the
+    track is 'truncated': v0/decel come from a quadratic fit (decel None if not > 0).
+
+    Returns dict(v0, decel, travel, duration, truncated, rest_idx, end_idx) or None.
+    """
+    n = min(len(xs), len(ys))
+    end = n - 1 if stop_idx is None else min(n - 1, int(stop_idx))
+    if contact_idx < 0 or contact_idx >= end:
+        return None
+    x0 = float(xs[contact_idx])
+    y0 = float(ys[contact_idx])
+
+    last = contact_idx
+    left_surface = False
+    for i in range(contact_idx + 1, end + 1):
+        if abs(float(ys[i]) - y0) > BLOCK_ROLL_FLAT_DY_PX:
+            left_surface = True
+            break
+        last = i
+
+    # Rest = first frame after which x never leaves tol of it for the rest of the
+    # surface track (needs >= REST_FRAMES after it). A local "no change for N frames"
+    # test fires early: GT x is whole pixels and the slow tail moves < 1 px per N frames.
+    rest_idx = None
+    if last - contact_idx >= BLOCK_ROLL_REST_FRAMES:
+        x_final = float(xs[last])
+        for r in range(contact_idx, last - BLOCK_ROLL_REST_FRAMES + 1):
+            if abs(float(xs[r]) - x_final) <= BLOCK_ROLL_REST_TOL_PX and all(
+                abs(float(xs[k]) - float(xs[r])) <= BLOCK_ROLL_REST_TOL_PX
+                for k in range(r + 1, last + 1)
+            ):
+                rest_idx = r
+                break
+        if rest_idx is not None and left_surface:
+            rest_idx = None  # it was still going when it left the platform
+
+    truncated = rest_idx is None
+    stop = last if truncated else rest_idx
+    travel = float(xs[stop]) - x0
+    duration = (stop - contact_idx) * frame_dt
+
+    if travel <= 0 or duration <= 0:
+        return {
+            "v0": 0.0, "decel": None, "travel": travel, "duration": duration,
+            "truncated": truncated, "left_surface": left_surface,
+            "rest_idx": rest_idx, "end_idx": stop,
+        }
+    if stop - contact_idx + 1 < BLOCK_ROLL_MIN_FIT_FRAMES:
+        return None
+    # Least-squares x = x0 + v0·t − ½·a·t² over contact → stop (robust to 1 px steps).
+    t = np.arange(stop - contact_idx + 1) * frame_dt
+    x = np.asarray(xs[contact_idx:stop + 1], dtype=float)
+    c2, c1, _ = np.polyfit(t, x, 2)
+    if not truncated:
+        if c1 > 0 and c2 < 0:
+            v0, decel = float(c1), float(-2.0 * c2)
+        else:  # degenerate fit: constant decel to rest over the observed D, T
+            v0 = 2.0 * travel / duration
+            decel = v0 / duration
+    else:
+        v0 = float(c1) if c1 > 0 else travel / duration
+        decel = float(-2.0 * c2) if c2 < 0 else None
+
+    return {
+        "v0": float(max(v0, 0.0)),
+        "decel": decel,
+        "travel": travel,
+        "duration": duration,
+        "truncated": truncated,
+        "left_surface": left_surface,
+        "rest_idx": rest_idx,
+        "end_idx": stop,
+    }
 
 
 def update_block_impulse_learning(
